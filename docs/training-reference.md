@@ -53,6 +53,17 @@ For a 4B starter, configure `generation_worker` and `generation_token_file` in y
 
 On the Studio, install the pinned Apple Silicon runtime from the DIYRL checkout. Its installer supplies SGLang, the compatible MLX and OpenAI SDK packages, and the DIYRL reload plugin. Use this interpreter for both Qwen3 and Qwen3.5. The 4B hybrid model has additional serving flags. Set `STUDIO_IP` to the private address reachable from the Spark, `POLICY_CACHE` to a dedicated writable directory, and `GENERATION_TOKEN_FILE` to an owner-readable file containing a random shared token. One trainer uses a generation worker at a time. [Pinned Apple Silicon installation](../experiments/qwen35_mlx/serving-runtime/README.md#native-mac-studio-worker)
 
+For a new worker, create the token once on the Mac. The subshell refuses to overwrite an existing file. Copy the file over SSH to the Ray head, keep its permissions at `600`, and set `HOST_GENERATION_TOKEN` to that copy’s path before starting the trainer container. [Trainer token mounts](../recipes/README.md#prepare-the-trainers)
+
+```bash
+mkdir -p "$HOME/.config/diyrl"
+(
+  set -C
+  umask 077
+  openssl rand -hex 32 > "$HOME/.config/diyrl/generation.token"
+)
+```
+
 ```bash
 # Replace the example address and point to your shared generation token.
 STUDIO_IP=${STUDIO_IP:-192.0.2.20}

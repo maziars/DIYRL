@@ -73,5 +73,6 @@ Save `git rev-parse HEAD` and `docker image inspect --format '{{.Id}}' "$TRAINER
 The image includes source archives and their notices for the ALFWorld planner and Jericho/Frotz, and build input files under `/usr/share/doc/diyrl-trainer`. Run the inventory tool against the built tag to record installed package versions and available license files. [Redistribution and source details](text-sources.md) · [Application dependency hashes](requirements-arm64.txt)
 
 ```bash
-python3 release/runtime/inventory.py "$TRAINER_IMAGE" > trainer-inventory.json
+mkdir -p results
+python3 release/runtime/inventory.py "$TRAINER_IMAGE" > results/trainer-inventory.json
 ```

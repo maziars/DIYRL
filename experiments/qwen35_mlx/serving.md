@@ -12,11 +12,14 @@ Each learner Spark providing Qwen3.5 generation uses the guarded 0.5.9 image. Th
 
 The probes accept a JSON array of token IDs produced by the tokenizer for the model under test, for example `[42, 93, 101, 321]`. The matrix repeats the supplied prefix to the requested lengths. Use a dedicated worker: the test flushes its cache and creates cold and primed requests. Collect scores at identical token histories, checkpoint digests, and observed cache-hit lengths. A server with the optional live decode-width trace can verify actual concurrency for the strict gate. Without that instrumentation, pass `--no-require-trace` to the gate and interpret the results as offered concurrency only.
 
+From the checkout root, create the results directory and save your token IDs as a JSON array at `results/prompt-ids.json`. The matrix records the serving machine’s model path.
+
 ```bash
-python3 experiments/qwen35_mlx/prefix_matrix.py --prefix-ids prompt-ids.json \
+mkdir -p results
+python3 experiments/qwen35_mlx/prefix_matrix.py --prefix-ids results/prompt-ids.json \
   --url "$SGLANG_URL" --backend mlx --hash-local-checkpoint \
-  --lengths 2049 --widths 1 --output matrix.json
-python3 experiments/qwen35_mlx/prefix_gate.py matrix.json --grid 512 \
+  --lengths 2049 --widths 1 --output results/matrix.json
+python3 experiments/qwen35_mlx/prefix_gate.py results/matrix.json --grid 512 \
   --lengths 2049 --widths 1 --no-require-trace
 ```
 

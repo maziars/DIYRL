@@ -3,3 +3,9 @@ __pycache__/
 .venv/
 *.egg-info/
 results/
+wandb/
+.env
+.env.*
+!.env.example
+.netrc
+*.token
