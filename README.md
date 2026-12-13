@@ -1,4 +1,4 @@
-# <img src="docs/diyrl-logo.svg" width="56" height="56" align="bottom" alt=""> DIYRL
+# <img src="docs/diyrl-logo.svg" width="56" height="56" align="absmiddle" alt=""> DIYRL
 
 Train a language model to use tools in ALFWorld on one or two NVIDIA DGX Sparks, optionally with an Apple Silicon Mac. Every starter recipe makes every learner Spark available for generation between training steps. Adding a Mac generator lets it work alongside the Sparks and collect the next batch while they train. The default model is BF16 Qwen3-4B-Instruct-2507. [See its training curve](#what-has-been-measured)
 
