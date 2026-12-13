@@ -1,0 +1,51 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index a585f7e..6f73553 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1115,6 +1115,7 @@ class Envs:
+     SGLANG_MLX_CACHE_LIMIT_GB = EnvFloat(None)
+     SGLANG_MLX_HYBRID_PROMPT_ONLY = EnvBool(False)
+     SGLANG_MLX_HYBRID_PREFILL_STEP = EnvInt(0)
++    SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE = EnvBool(False)
+ 
+     # ===================================================================
+     # Ascend NPU
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index e505723..6478c0c 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -161,6 +161,7 @@ class MlxModelRunner:
+     # ``_trunk`` is the headless trunk, resolved in _load_model.
+     _trunk = None
+     _canonical_step = 0
++    _single_row_hybrid_decode = False
+     _enable_sampling = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -237,6 +238,7 @@ class MlxModelRunner:
+             layer_window_sizes=get_layer_window_sizes(self.model),
+         )
+         self._canonical_step = 0
++        self._single_row_hybrid_decode = envs.SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE.get()
+         if self._cache_layout.has_auxiliary_state:
+             self._canonical_step = envs.SGLANG_MLX_HYBRID_PREFILL_STEP.get()
+             if self._canonical_step and (
+@@ -1412,8 +1414,17 @@ class MlxModelRunner:
+         native cache implements mlx-lm's merge/extract protocol, otherwise
+         they fall back to per-request execution.
+         """
++        if self._single_row_hybrid_decode and len(caches) > 1:
++            # Keep the model's matmul and attention shapes independent of other
++            # requests. Sampling still consumes all original rows in one call.
++            return mx.concatenate([
++                self._hybrid_decode_logits([cache], batched_input[i:i+1], [rid])
++                for i, (cache, rid) in enumerate(zip(caches, req_ids, strict=True))
++            ], axis=0)
++        return self._hybrid_decode_logits(caches, batched_input, req_ids)
++
++    def _hybrid_decode_logits(self, caches, batched_input, req_ids):
+         batch_size = len(caches)
+-
+         hidden_states = self._model_embed(batched_input)
+ 
+         ctx = self._build_batched_decode_context(caches, req_ids)

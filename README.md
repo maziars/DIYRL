@@ -1,0 +1,75 @@
+# DIYRL
+
+Train a language model to use tools in ALFWorld on one or two NVIDIA DGX Sparks, optionally with an Apple Silicon Mac. Every starter recipe makes every learner Spark available for generation between training steps. Adding a Mac generator lets it work alongside the Sparks and collect the next batch while they train. The default model is BF16 Qwen3-4B-Instruct-2507.
+
+## Choose your hardware
+
+| Hardware | Generation | Training | Default schedule | Starter inventory |
+|---|---|---|---|---|
+| One Spark | Spark | Spark | Synchronous phase swap | [one-spark.toml](recipes/one-spark.toml) |
+| Two Sparks | Both Sparks | Both Sparks | Synchronous phase swap | [two-sparks.toml](recipes/two-sparks.toml) |
+| One Spark + Mac | Spark and Mac | Spark | Bounded async | [one-spark-mac.toml](recipes/one-spark-mac.toml) |
+| Two Sparks + Mac | Both Sparks and Mac | Both Sparks | Bounded async | [two-sparks-mac.toml](recipes/two-sparks-mac.toml) |
+
+Copy the inventory for your hardware and set the addresses. The same launch command uses the listed Spark count and adds the configured Mac generator. If the Mac has already finished the next batch when training ends, the Sparks can go straight to the next update. Environments run on the rollout host by default. You can explicitly move environments to a Mac, dedicate the Sparks to training, or change the schedule for a comparison. The generation and environment endpoints may be on separate Macs, with independent capacity limits. [Worker setup and placement overrides](recipes/README.md) · [Hardware checks](docs/qualification.md)
+
+## First run
+
+Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. The source build took **43 min 24 s** on our Spark with an empty BuildKit cache. The locally loaded trainer image was **26.6 GiB**. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
+
+```bash
+git clone --branch v0.1.0 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
+cd DIYRL
+export BUILDX_BUILDER=diyrl-build
+docker buildx inspect "$BUILDX_BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDX_BUILDER" --driver docker-container
+export TRAINER_IMAGE=diyrl-trainer:gb10-source
+release/runtime/build-trainer.sh
+```
+
+1. On each Spark, verify the built image as the user who will train. [GPU check](release/runtime/README.md#verify-the-installed-image)
+2. Start a trainer container as UID 1000 on each Spark with the checkout, assets and outputs mounted. Start Ray on the learner Sparks. [Trainer image and verification](release/runtime/README.md) · [Container, Ray and worker token mounts](recipes/README.md#prepare-the-trainers)
+3. Copy your chosen inventory into the trainer container as `/tmp/diyrl.toml` and set the head address. For a Mac inventory, also set the Mac generator address and start its worker. [Configure the workers](recipes/README.md#configure-the-workers-your-layout-uses)
+4. Prepare the model and games so they are visible to each learner at the same paths. Run the two-update smoke from the head container. It uses two prompts × two samples per update and saves the optimizer at update 2. [Asset preparation](docs/assets.md)
+
+```bash
+python3 -m diyrl.prepare_assets --model qwen3-4B-Instruct-2507 --assets /assets
+python3 -m recipes.alfworld /tmp/diyrl.toml --smoke --last-iteration 2 --output /results/first --run
+```
+
+Omit `--run` to preview the trainer command. Inside a container launched by `rl-run` and `nas-docker`, omit `--output` to use the installation's staged checkpoint root. A smaller one-update Qwen3.5-0.8B diagnostic is available for a single Spark. [Short-run recipes](recipes/README.md#run-a-first-update)
+
+On success, `train/latest_checkpointed_iteration.txt` contains `2`. The sampled trajectories are in `rollouts/`, and `policies/rollout-2/` contains the HF export for inference. To continue learning, pass the complete native `train/` directory to `--resume-from` and choose a fresh output directory. A two-rank checkpoint needs shards from both Sparks. The 4B recipes also restore the saved prompt position. [Resume command](recipes/README.md#inspect-and-resume)
+
+The release checks exercise both a fresh start from the public BF16 model and a continuation from an optimizer checkpoint on shared storage. The release notes give the measured build time, the exact trainer image ID and the results for one and two Sparks. [Source-build results](https://github.com/maziars/DIYRL/releases/tag/v0.1.0) · [How resume is checked](docs/qualification.md#clean-install-and-optimizer-resume)
+
+## The full 4B recipe
+
+The full recipe uses 16 prompts × 8 samples per update, up to 30 environment actions, 4,096 response tokens per turn and an optimizer save every 10 updates. With a Mac, bounded async lets each sampled token be at most one learner update old.
+
+If your smoke run used a Mac, wait for it to finish, then stop its worker with Ctrl-C in the Mac terminal and start the Qwen3 full-context worker. The context changes from 8,192 to 262,144 tokens. Policy updates within each run still load in place. Then launch training on the head Spark. [Mac worker commands](docs/training-reference.md#run-generation-on-a-mac-studio)
+
+```bash
+python3 -m recipes.alfworld /tmp/diyrl.toml --last-iteration 100 --output /results/qwen3-4b --run
+```
+
+The hybrid-attention Qwen3.5-4B uses the same placement choices with a guarded CUDA worker on each generating Spark and its own MLX prefix-cache settings. [Model defaults](diyrl/profiles.py) · [Qwen3.5 serving setup](experiments/qwen35_mlx/serving.md)
+
+Dressage supplies the agent loop, reward, and token-in/token-out bookkeeping. SGLang serves tokens on CUDA and Apple Silicon. Slime and Megatron run the learner. DIYRL routes generation, leases remote environments, verifies policy updates and saves the state needed to resume. [Changing a model, task, or reward](docs/customizing.md)
+
+## What has been measured
+
+The following measurements used previously built trainer images. The main Qwen3-4B recipe continued a Dressage checkpoint at update 60 on two Spark learners. Mean logged ALFWorld trajectory reward was **0.484** over updates 61–100 with Studio generation and **0.562** over updates 101–134 with joint generation. The second segment resumed the policy at checkpoint 100 and trained on subsequent prompts. Both used 16 prompts × 8 samples. [Reward for all 74 completed updates and metric definition](docs/training-history.json)
+
+![Logged ALFWorld reward for each Qwen3-4B training update from 61 to 134, with the change in generation placement after checkpoint 100.](docs/training-history.svg)
+
+All four Qwen3 starter placements completed two optimizer updates and saved checkpoint 2. In the two-Spark smoke, each Spark generated eight replies per update and both trained. With one Spark and a Studio, each generated eight replies for the first update. The Studio finished the second batch during lookahead. After publishing the policy, the learner waited under 0.01 seconds to retrieve that batch. [Per-starter hardware results](docs/qualification.md#release-candidate-hardware)
+
+Two Sparks trained Qwen3.5-4B for two synchronous updates using their own generators. A new job restored checkpoint 2 from shared storage, matched all 426 actor tensors, and trained update 3. Adding a Studio to the two-Spark setup gave it 16 of 30 turns over the same two fresh batches, with an in-place weight refresh. Rollout collection took 24.6 / 24.7 seconds on the Sparks and 24.8 / 17.4 seconds with the Studio. Each batch had four trajectories. [Matched settings, times and hardware evidence](docs/qualification.md#two-sparks-with-or-without-a-studio-generator)
+
+A historical one-Spark fixed-batch comparison matched all 320 policy tensors across DIYRL and the Dressage fork at both checked exports. The six-game held-out smoke scored 0/6 for the historical base and two short-trained policies. [One-Spark checks](docs/qualification.md#other-hardware-checks) · [Run the six-game evaluation](docs/heldout.md)
+
+For installation trouble, start with the image’s GPU check and the output tracker. The hardware guide explains CUDA memory release, policy verification, and the older run commands. [Runtime verification](release/runtime/README.md) · [Training reference](docs/training-reference.md) · [W&B metrics](docs/training-reference.md#choose-a-model-and-rollout-mode)
+
+## License
+
+DIYRL was developed by Maziar Sanjabi and is distributed under Apache-2.0. Model, dataset and dependency licenses apply to their respective artifacts. [License](LICENSE) · [Attributions](NOTICE) · [Trainer source and notices](release/runtime/text-sources.md)

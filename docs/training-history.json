@@ -1,0 +1,341 @@
+{
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "task": "ALFWorld TextWorld",
+  "metric": "rollout/raw_reward_trajectory_mean",
+  "unit": "mean logged binary ALFWorld reward per included parent trajectory",
+  "definition": "ALFWorld assigns 1 for task success and 0 otherwise. Dressage excludes removed segments, segments with zero response length, and segments whose loss mask is entirely zero. For each parent_traj_id with an eligible segment, it takes the raw reward from the highest eligible segment_index. Each included parent contributes once to that rollout step's mean before GRPO advantage processing. The segment means below give equal weight to each completed update.",
+  "training": {
+    "learner": "Megatron on two NVIDIA DGX Sparks",
+    "precision": "BF16",
+    "schedule": "asynchronous, one update of lookahead",
+    "prompts_per_update": 16,
+    "samples_per_prompt": 8,
+    "configured_trajectories_per_update": 128,
+    "response_token_limit_per_turn": 4096,
+    "configured_context_tokens": 262144,
+    "sampling_temperature": 1,
+    "advantage_estimator": "GRPO",
+    "use_rollout_logprobs": true,
+    "use_tis": false
+  },
+  "columns": [
+    "completed_optimizer_update",
+    "mean_training_trajectory_reward"
+  ],
+  "rewards": [
+    [
+      61,
+      0.4296875
+    ],
+    [
+      62,
+      0.5234375
+    ],
+    [
+      63,
+      0.3671875
+    ],
+    [
+      64,
+      0.640625
+    ],
+    [
+      65,
+      0.5546875
+    ],
+    [
+      66,
+      0.265625
+    ],
+    [
+      67,
+      0.359375
+    ],
+    [
+      68,
+      0.4296875
+    ],
+    [
+      69,
+      0.234375
+    ],
+    [
+      70,
+      0.3828125
+    ],
+    [
+      71,
+      0.3984375
+    ],
+    [
+      72,
+      0.40625
+    ],
+    [
+      73,
+      0.65625
+    ],
+    [
+      74,
+      0.5625
+    ],
+    [
+      75,
+      0.53125
+    ],
+    [
+      76,
+      0.3359375
+    ],
+    [
+      77,
+      0.484375
+    ],
+    [
+      78,
+      0.515625
+    ],
+    [
+      79,
+      0.6171875
+    ],
+    [
+      80,
+      0.453125
+    ],
+    [
+      81,
+      0.5234375
+    ],
+    [
+      82,
+      0.3125
+    ],
+    [
+      83,
+      0.5390625
+    ],
+    [
+      84,
+      0.6875
+    ],
+    [
+      85,
+      0.40625
+    ],
+    [
+      86,
+      0.328125
+    ],
+    [
+      87,
+      0.53125
+    ],
+    [
+      88,
+      0.4921875
+    ],
+    [
+      89,
+      0.53125
+    ],
+    [
+      90,
+      0.375
+    ],
+    [
+      91,
+      0.5
+    ],
+    [
+      92,
+      0.4921875
+    ],
+    [
+      93,
+      0.6328125
+    ],
+    [
+      94,
+      0.4921875
+    ],
+    [
+      95,
+      0.6953125
+    ],
+    [
+      96,
+      0.46875
+    ],
+    [
+      97,
+      0.4140625
+    ],
+    [
+      98,
+      0.546875
+    ],
+    [
+      99,
+      0.625
+    ],
+    [
+      100,
+      0.625
+    ],
+    [
+      101,
+      0.4296875
+    ],
+    [
+      102,
+      0.6953125
+    ],
+    [
+      103,
+      0.7265625
+    ],
+    [
+      104,
+      0.421875
+    ],
+    [
+      105,
+      0.6640625
+    ],
+    [
+      106,
+      0.5625
+    ],
+    [
+      107,
+      0.515625
+    ],
+    [
+      108,
+      0.515625
+    ],
+    [
+      109,
+      0.65625
+    ],
+    [
+      110,
+      0.3828125
+    ],
+    [
+      111,
+      0.484375
+    ],
+    [
+      112,
+      0.6171875
+    ],
+    [
+      113,
+      0.546875
+    ],
+    [
+      114,
+      0.5859375
+    ],
+    [
+      115,
+      0.46875
+    ],
+    [
+      116,
+      0.734375
+    ],
+    [
+      117,
+      0.65625
+    ],
+    [
+      118,
+      0.4453125
+    ],
+    [
+      119,
+      0.625
+    ],
+    [
+      120,
+      0.453125
+    ],
+    [
+      121,
+      0.640625
+    ],
+    [
+      122,
+      0.328125
+    ],
+    [
+      123,
+      0.859375
+    ],
+    [
+      124,
+      0.5234375
+    ],
+    [
+      125,
+      0.46875
+    ],
+    [
+      126,
+      0.625
+    ],
+    [
+      127,
+      0.4609375
+    ],
+    [
+      128,
+      0.671875
+    ],
+    [
+      129,
+      0.625
+    ],
+    [
+      130,
+      0.546875
+    ],
+    [
+      131,
+      0.5703125
+    ],
+    [
+      132,
+      0.3984375
+    ],
+    [
+      133,
+      0.6796875
+    ],
+    [
+      134,
+      0.5234375
+    ]
+  ],
+  "segments": [
+    {
+      "resumed_optimizer_iteration": 60,
+      "first_completed_update": 61,
+      "last_completed_update": 100,
+      "completed_updates": 40,
+      "generation": "Mac Studio",
+      "training_reward_mean": 0.4841796875
+    },
+    {
+      "resumed_optimizer_iteration": 100,
+      "first_completed_update": 101,
+      "last_completed_update": 134,
+      "completed_updates": 34,
+      "generation": "Mac Studio and both learner Sparks between optimizer steps",
+      "training_reward_mean": 0.5620404411764706
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+DIYRL includes GB10 trainer hooks, native environment leases, and Mac policy serving and replay code adapted from Dressage-GB10-TITO at
+251443274fa8df11ed86008b98d6598efaef61d8.
+The ALFWorld episode agent is adapted from upstream Dressage at
+3e3142fe8ea07e4504c3b20a936a4c201a3de44c.
+
+Dressage
+Copyright 2026 Dressage contributors
+
+The Dressage Git submodule includes its LICENSE and NOTICE. The Slime Git
+submodule includes its LICENSE.
+
+The serving patches modify source from SGLang, distributed under the Apache
+License, Version 2.0.
+
+The six-game evaluation uses ALFWorld by Mohit Shridhar and collaborators
+and instructions from ALFRED by Mohit Shridhar and collaborators. DIYRL
+ships the game selection and file fingerprints. It reads the instructions
+from the user's copy of ALFWorld at evaluation time.

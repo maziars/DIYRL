@@ -1,0 +1,2 @@
+# In a unified patch an empty context line starts with one space.
+*.patch whitespace=-blank-at-eol

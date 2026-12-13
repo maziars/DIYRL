@@ -1,0 +1,17 @@
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index bbf9a61..6e8fc3f 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -3297,6 +3297,12 @@ class Scheduler(
+             self._add_request_to_queue(req)
+             return
+ 
++        # The MLX runner only returns output scores. On retraction the fill
++        # sequence includes previously sampled tokens: a fixed start equal to
++        # the original input length would incorrectly request scores for them.
++        if get_device().mlx_enable_sampling and req.return_logprob:
++            req.logprob_start_len = -1
++
+         if recv_req.return_routed_experts:
+             error_msg = None
+             if recv_req.routed_experts_start_len < 0:

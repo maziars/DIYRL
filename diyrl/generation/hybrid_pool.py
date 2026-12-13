@@ -1,0 +1,591 @@
+"""Run-local generation leases and turn-boundary handoffs for Dressage TITO."""
+
+import argparse
+import asyncio
+from contextlib import suppress
+from dataclasses import dataclass, field
+import hmac
+import json
+import logging
+import math
+import os
+from pathlib import Path
+from time import monotonic
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
+import httpx
+from pydantic import BaseModel, Field, field_validator, model_validator
+import uvicorn
+
+from diyrl.gb10.proxy import GB10RouterClient, tito_app
+from diyrl.profiles import PROFILES, QWEN3
+
+from .protocol import Version, WorkerID
+from .config import synchronous_rollouts, uses_spark_disk_workers
+from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, policy_lag
+
+
+logger = logging.getLogger(__name__)
+Backend = Literal["mac", "cuda"]
+
+
+def _origin(value: str) -> str:
+    parsed = urlsplit(value)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
+            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment or parsed.port == 0):
+        raise ValueError("The generation worker URL must be an HTTP(S) origin")
+    return value.rstrip("/")
+
+
+class WorkerReady(BaseModel):
+    backend: Backend
+    url: str
+    slots: int = Field(gt=0)
+    version: Version
+    native_version: str = Field(min_length=1)
+    max_input_tokens: int | None = Field(default=None, gt=0)
+    max_context_tokens: int | None = Field(default=None, gt=0)
+
+    _validate_origin = field_validator("url")(_origin)
+
+    @model_validator(mode="after")
+    def check_versions(self):
+        if self.native_version.strip().lower() in {"", "-1", "none", "unknown"}:
+            raise ValueError("The worker must confirm a native policy version")
+        if self.backend == "mac" and self.native_version != self.version:
+            raise ValueError("Mac workers publish the canonical policy version directly")
+        return self
+
+    def fits(self, prompt_tokens: int, new_tokens: int) -> bool:
+        return (
+            (self.max_input_tokens is None or prompt_tokens <= self.max_input_tokens)
+            and (self.max_context_tokens is None or prompt_tokens + new_tokens <= self.max_context_tokens)
+        )
+
+
+class Cohort(BaseModel):
+    version: Version
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    workers: dict[WorkerID, WorkerReady]
+
+
+class DrainRequest(BaseModel):
+    backend: Backend
+    timeout: float = Field(default=600, gt=0, le=3600)
+
+
+@dataclass
+class Worker:
+    worker_id: str
+    ready: WorkerReady
+    accepting: bool = True
+    failed: bool = False
+    reserved: int = 0
+
+
+@dataclass
+class Episode:
+    target: RolloutTarget
+    deadline: float
+    worker: Worker | None = None
+    request_id: str | None = None
+    releasing: asyncio.Task | None = None
+    closing: bool = False
+    turns: list[dict] = field(default_factory=list)
+
+
+class HybridRouterClient(GB10RouterClient):
+    """Route complete model turns while preserving the caller's TITO session."""
+
+    def __init__(
+        self, mac_origin: str | None, token: str, *, request_timeout: float = 175, admission_timeout: float = 600,
+        trajectory_timeout: float = TRAJECTORY_TIMEOUT, cohort_origins: dict[str, str] | None = None,
+        individual_admission: bool = False, require_exact_policy: bool = False,
+        router_origin: str = "http://127.0.0.1", **transport_options,
+    ):
+        if not token:
+            raise ValueError("The generation worker token file is empty")
+        self.mac_origin = _origin(mac_origin) if mac_origin is not None else None
+        if self.mac_origin is None and individual_admission:
+            raise ValueError("Spark-only generation requires synchronous rollouts")
+        # Disk workers share an authenticated, versioned transport. They can be admitted
+        # individually during lookahead or atomically for a synchronous collection.
+        self.disk_origins = None if cohort_origins is None else {k: _origin(v) for k, v in cohort_origins.items()}
+        if self.disk_origins is not None:
+            origins = set(self.disk_origins.values())
+            if (len(origins) != len(self.disk_origins) or len(origins - {self.mac_origin}) not in (1, 2)
+                    or (self.mac_origin is not None and self.mac_origin not in origins)):
+                raise ValueError("Expected one or two distinct Spark origins and the configured Mac, if present")
+        self.atomic_cohort = self.disk_origins is not None and not individual_admission
+        self.require_exact_policy = self.atomic_cohort or require_exact_policy or self.mac_origin is None
+        self.token = token
+        timeout = httpx.Timeout(request_timeout, connect=5)
+        super().__init__(self.mac_origin or _origin(router_origin), timeout=timeout, **transport_options)
+        # Raw Slime CUDA engines use the unauthenticated client above. Only configured
+        # Mac or disk-worker APIs receive the run's bearer token.
+        api_origin = self.mac_origin or next(iter((self.disk_origins or {}).values()), None)
+        self.worker_api = None
+        if api_origin is not None:
+            self.worker_api = GB10RouterClient(
+                api_origin, timeout=timeout, headers={"Authorization": f"Bearer {token}"}, **transport_options,
+            )
+        self.admission_timeout = admission_timeout
+        self.trajectory_timeout = trajectory_timeout
+        self.cohort = None
+        self.closing_cohort = False
+        self.workers: dict[str, Worker] = {}
+        self.episodes: dict[str, Episode] = {}
+        self.draining: set[Backend] = set()
+        self.changed = asyncio.Event()
+
+    def _check_disk_worker(self, name: str, ready: WorkerReady) -> None:
+        if (self.disk_origins.get(name) != ready.url or ready.native_version != ready.version
+                or ready.backend != ("mac" if ready.url == self.mac_origin else "cuda")):
+            raise HTTPException(409, "A worker has the wrong identity, backend or native policy")
+
+    def open_cohort(self, cohort: Cohort) -> None:
+        if not self.atomic_cohort:
+            raise HTTPException(409, "This proxy uses individual worker admission")
+        if self.cohort == cohort and all(worker.accepting and not worker.failed for worker in self.workers.values()):
+            return
+        if (self.cohort is not None or self.episodes or self.draining or self.closing_cohort
+                or any(w.failed or w.accepting or w.reserved for w in self.workers.values())):
+            raise HTTPException(409, "Drain the previous cohort before admitting a policy")
+        if set(cohort.workers) != set(self.disk_origins):
+            raise HTTPException(409, "Incomplete or unexpected physical workers")
+        for name, worker in cohort.workers.items():
+            self._check_disk_worker(name, worker)
+            if worker.version != cohort.version:
+                raise HTTPException(409, "Worker policy differs from the published cohort")
+        # No awaits between verification and admission of all configured worker records.
+        self.workers = {name: Worker(name, ready) for name, ready in cohort.workers.items()}
+        self.cohort = cohort
+        self.changed.set()
+
+    async def close_cohort(self, timeout: float) -> dict:
+        if not self.atomic_cohort:
+            raise HTTPException(409, "This proxy uses individual worker admission")
+        if self.closing_cohort:
+            raise HTTPException(409, "A cohort drain is in progress")
+        self.closing_cohort = True
+        try:
+            self.cohort = None
+            for worker in self.workers.values():
+                worker.accepting = False
+            self.changed.set()
+            backends = {worker.ready.backend for worker in self.workers.values()}
+            await asyncio.gather(*(self.drain(DrainRequest(backend=role, timeout=timeout)) for role in backends))
+            if self.episodes:
+                raise HTTPException(409, "A synchronous collection still has open episodes")
+            return self.status()
+        finally:
+            self.closing_cohort = False
+
+    def open_worker(self, worker_id: str, ready: WorkerReady) -> None:
+        if self.atomic_cohort:
+            raise HTTPException(409, "Use atomic cohort publication for synchronous generation")
+        if self.disk_origins is not None:
+            self._check_disk_worker(worker_id, ready)
+            if ready.max_context_tokens is None or ready.max_input_tokens is None:
+                raise HTTPException(409, "Disk worker admission requires verified token limits")
+        if ready.backend in self.draining:
+            raise HTTPException(409, "Drain must finish before opening this backend")
+        if ready.backend == "mac" and ready.url != self.mac_origin:
+            raise HTTPException(409, "Mac worker origin does not match the configured endpoint")
+        if any(other_id != worker_id and other.ready.url == ready.url for other_id, other in self.workers.items()):
+            raise HTTPException(409, "The worker origin is already registered")
+        if worker := self.workers.get(worker_id):
+            if worker.failed or worker.ready.backend != ready.backend or worker.ready.url != ready.url:
+                raise HTTPException(409, "Worker identity changed or needs recovery")
+            if worker.accepting and worker.ready == ready:
+                return
+            if worker.accepting or worker.reserved:
+                raise HTTPException(409, "Drain the worker before replacing its verified policy")
+        self.workers[worker_id] = Worker(worker_id, ready)
+        self.changed.set()
+
+    def register(self, session: str, target: RolloutTarget) -> None:
+        self._expire()
+        if self.require_exact_policy:
+            version = f"{target.run}-{target.rollout_id:06d}"
+            if self.atomic_cohort and (self.cohort is None or self.cohort.version != version):
+                raise HTTPException(409, "Trajectory requires the exactly published synchronous cohort")
+            if target.max_lag != 0 or not any(w.accepting and w.ready.version == version for w in self.workers.values()):
+                raise HTTPException(409, "Trajectory requires a verified worker with the exact synchronous policy")
+        if episode := self.episodes.get(session):
+            if episode.target != target or episode.closing:
+                raise HTTPException(409, "Conflicting trajectory registration")
+            return
+        self.episodes[session] = Episode(target, monotonic() + self.trajectory_timeout)
+
+    def _fault(self, worker: Worker, reason: str) -> None:
+        logger.error("Closing hybrid worker %s: %s", worker.worker_id, reason)
+        worker.failed = True
+        worker.accepting = False
+        if self.atomic_cohort:
+            self.cohort = None
+            for member in self.workers.values():
+                member.accepting = False
+        self.changed.set()
+
+    def _start_release(self, session: str, episode: Episode) -> asyncio.Task | None:
+        if episode.releasing is None and episode.worker is not None:
+            episode.releasing = asyncio.create_task(self._release_worker(session, episode, episode.worker))
+        return episode.releasing
+
+    def _forget(self, session: str, episode: Episode) -> None:
+        if self.episodes.get(session) is episode:
+            del self.episodes[session]
+
+    async def _release_worker(self, session: str, episode: Episode, worker: Worker) -> None:
+        try:
+            if worker.ready.backend == "mac":
+                response = await self.worker_api.http.delete(f"{self.mac_origin}/trajectories/{session}", timeout=5)
+                response.raise_for_status()
+        except httpx.HTTPError:
+            self._fault(worker, "could not confirm native lease release")
+        finally:
+            worker.reserved -= 1
+            episode.worker = None
+            episode.releasing = None
+            if episode.closing and episode.request_id is None:
+                self._forget(session, episode)
+            self.changed.set()
+
+    def _expire(self) -> None:
+        now = monotonic()
+        for session, episode in list(self.episodes.items()):
+            if episode.request_id is None and now >= episode.deadline:
+                episode.closing = True
+                if self._start_release(session, episode) is None:
+                    self._forget(session, episode)
+
+    async def drain(self, request: DrainRequest) -> dict:
+        if request.backend in self.draining:
+            raise HTTPException(409, "A drain is already running for this backend")
+        self.draining.add(request.backend)
+        workers = [worker for worker in self.workers.values() if worker.ready.backend == request.backend]
+        for worker in workers:
+            worker.accepting = False
+        self.changed.set()
+        try:
+            async with asyncio.timeout(request.timeout):
+                while any(worker.reserved for worker in workers):
+                    for session, episode in self.episodes.items():
+                        worker = episode.worker
+                        if worker and worker.ready.backend == request.backend and episode.request_id is None:
+                            self._start_release(session, episode)
+                    self.changed.clear()
+                    await self.changed.wait()
+        except TimeoutError as exc:
+            raise HTTPException(504, "Generation backend did not become idle") from exc
+        finally:
+            self.draining.remove(request.backend)
+        if any(worker.failed for worker in workers):
+            raise HTTPException(503, "Generation backend has an unverified request or release")
+        return {"backend": request.backend, "workers": [worker.worker_id for worker in workers]}
+
+    def _choose(self, episode: Episode, excluded: set[str], prompt_tokens: int, new_tokens: int) -> Worker | None:
+        latest = episode.turns[-1]["version"] if episode.turns else None
+        candidates = []
+        for worker in self.workers.values():
+            ready = worker.ready
+            if not worker.accepting or worker.reserved >= ready.slots or worker.worker_id in excluded:
+                continue
+            if not ready.fits(prompt_tokens, new_tokens):
+                continue
+            try:
+                lag = policy_lag(ready.version, episode.target)
+            except ValueError:
+                continue
+            if latest is not None and lag > policy_lag(latest, episode.target):
+                continue
+            candidates.append((lag, worker.reserved / ready.slots, worker.worker_id, worker))
+        return min(candidates)[-1] if candidates else None
+
+    async def _acquire(self, session: str, episode: Episode, prompt_tokens: int, requested: int) -> tuple[Worker, int]:
+        excluded = set()
+        try:
+            async with asyncio.timeout(self.admission_timeout):
+                while True:
+                    if self.atomic_cohort and self.cohort is None:
+                        raise HTTPException(409, "Synchronous generation cohort is closed")
+                    if episode.closing or monotonic() >= episode.deadline:
+                        raise HTTPException(409, "Trajectory has closed or expired")
+                    new_tokens = self._turn_budget(episode.target, prompt_tokens, requested)
+                    if episode.releasing:
+                        await asyncio.shield(episode.releasing)
+                    elif worker := episode.worker:
+                        if worker.accepting and worker.ready.fits(prompt_tokens, new_tokens):
+                            return worker, new_tokens
+                        await asyncio.shield(self._start_release(session, episode))
+                    elif worker := self._choose(episode, excluded, prompt_tokens, new_tokens):
+                        worker.reserved += 1
+                        episode.worker = worker
+                        if worker.ready.backend == "mac":
+                            endpoint = f"{self.mac_origin}/trajectories/{session}"
+                            payload = episode.target.model_dump()
+                            try:
+                                response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
+                            except httpx.TransportError:
+                                # Native registration is idempotent for the same session and rollout target.
+                                response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
+                            if response.status_code in {429, 503}:
+                                excluded.add(worker.worker_id)
+                                await asyncio.shield(self._start_release(session, episode))
+                                continue
+                            response.raise_for_status()
+                            if response.json().get("version") != worker.ready.version:
+                                self._fault(worker, "native lease returned a different policy")
+                                raise HTTPException(502, "Native lease returned a different policy")
+                        # The driver can close admission during the Mac lease RPC.
+                        if worker.accepting and not episode.closing:
+                            return worker, new_tokens
+                    else:
+                        self._expire()
+                        self.changed.clear()
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(self.changed.wait(), 0.25 if excluded else 1)
+                        excluded.clear()
+        except TimeoutError as exc:
+            raise HTTPException(504, "No eligible generation worker became available") from exc
+
+    def _turn_budget(self, target: RolloutTarget, prompt_tokens: int, requested: int) -> int:
+        if self.require_exact_policy:
+            # The synchronous trainer publishes its workers before starting collection.
+            version = f"{target.run}-{target.rollout_id:06d}"
+            ready = [w.ready for w in self.workers.values() if w.accepting and w.ready.version == version]
+        elif (self.disk_origins is not None and len(self.workers) == len(self.disk_origins)
+              and all(w.accepting for w in self.workers.values())):
+            # An async Spark can return from training with a larger KV capacity.
+            ready = [w.ready for w in self.workers.values()]
+        else:
+            return requested
+        if not ready or any(worker.fits(prompt_tokens, requested) for worker in ready):
+            return requested
+        if self.mac_origin is None and requested > 0:
+            # A CUDA scheduler reserves positions within its configured context. Cap
+            # at the largest verified window for this policy, even if that Spark is busy.
+            remaining = [worker.max_context_tokens - prompt_tokens for worker in ready
+                         if worker.max_context_tokens is not None and worker.fits(prompt_tokens, 1)]
+            if remaining:
+                return max(remaining)
+            raise HTTPException(422, "No verified Spark can fit this prompt and one generated token")
+        raise HTTPException(422, "The requested turn exceeds every verified worker context budget")
+
+    def _endpoint(self, session: str, worker: Worker):
+        if worker.ready.backend == "mac":
+            return self.worker_api, f"{self.mac_origin}/trajectories/{session}"
+        if self.disk_origins is not None:
+            return self.worker_api, f"{worker.ready.url}/policies/{worker.ready.version}"
+        return self, worker.ready.url
+
+    async def generate(
+        self, input_ids, sampling_params, *, routing_key=None, request_id=None, worker_url=None,
+        return_logprob=True, **kwargs,
+    ):
+        if not return_logprob:
+            raise HTTPException(422, "Hybrid generation requires sampled-token logprobs")
+        episode = self.episodes.get(routing_key)
+        if episode is None or episode.closing or not request_id:
+            raise HTTPException(409, "An open hybrid trajectory is required for generation")
+        if episode.request_id is not None:
+            raise HTTPException(409, "Trajectory already has a generation request")
+        if monotonic() >= episode.deadline:
+            self._expire()
+            raise HTTPException(409, "Trajectory registration expired")
+        episode.request_id = request_id
+        worker = None
+        try:
+            requested = sampling_params.get("max_new_tokens") or 0
+            worker, budget = await self._acquire(routing_key, episode, len(input_ids), requested)
+            if budget != requested:
+                sampling_params = {**sampling_params, "max_new_tokens": budget}
+            client, endpoint = self._endpoint(routing_key, worker)
+            reply = await GB10RouterClient.generate(
+                client, input_ids, sampling_params, worker_url=endpoint,
+                routing_key=routing_key, request_id=request_id, **kwargs,
+            )
+            ready = worker.ready
+            if (reply.weight_version != ready.native_version or not reply.output_versions
+                    or any(version != ready.native_version for version in reply.output_versions)):
+                self._fault(worker, "generated response did not match the verified native policy")
+                raise HTTPException(502, "Generated response did not match the verified native policy")
+            reply.meta_info["weight_version"] = ready.version
+            reply.output_versions = [ready.version] * len(reply.output_ids)
+            turn_prefix = f"dressage-{routing_key}-"
+            turn_id = request_id.removeprefix(turn_prefix).rpartition("-")[0] if request_id.startswith(turn_prefix) else ""
+            episode.turns.append({
+                "turn_id": turn_id, "backend": ready.backend, "worker_id": worker.worker_id,
+                "version": ready.version, "output_ids": reply.output_ids,
+                "output_logprobs": reply.output_token_logprobs,
+                "prompt_tokens": reply.meta_info.get("prompt_tokens"),
+                "cached_tokens": reply.meta_info.get("cached_tokens"),
+            })
+            return reply
+        except httpx.DecodingError:
+            if worker is not None:
+                self._fault(worker, "native response did not contain aligned token metadata")
+            raise
+        except (httpx.TransportError, asyncio.CancelledError):
+            if worker is not None:
+                self._fault(worker, "native request completion is uncertain")
+                with suppress(httpx.HTTPError):
+                    await self._abort_native(routing_key, worker, request_id)
+            raise
+        finally:
+            episode.request_id = None
+            if episode.closing or worker is None or not worker.accepting:
+                self._start_release(routing_key, episode)
+            if episode.closing and episode.worker is None:
+                self._forget(routing_key, episode)
+            self.changed.set()
+
+    async def _abort_native(self, session: str, worker: Worker, request_id: str) -> None:
+        client, endpoint = self._endpoint(session, worker)
+        response = await client.http.post(f"{endpoint}/abort_request", json={"rid": request_id}, timeout=5)
+        response.raise_for_status()
+
+    async def abort_request(self, request_id, *, routing_key=None, worker_url=None, abort_all=False):
+        if abort_all:
+            raise ValueError("Hybrid generation aborts requests by trajectory and request ID")
+        episode = self.episodes.get(routing_key)
+        if episode and episode.worker and episode.request_id == request_id:
+            await self._abort_native(routing_key, episode.worker, request_id)
+        return {"success": True, "rid": request_id, "request_id": request_id}
+
+    async def drop(self, session: str, *, finish: bool = False) -> dict | None:
+        if not (episode := self.episodes.get(session)):
+            if finish:
+                raise HTTPException(404, "Unknown hybrid trajectory")
+            return None
+        if finish and (episode.request_id is not None or episode.closing):
+            raise HTTPException(409, "Trajectory cannot be finished while a turn is active or closing")
+        episode.closing = True
+        self.changed.set()
+        if episode.request_id is not None:
+            if episode.worker:
+                with suppress(httpx.HTTPError):
+                    await self._abort_native(session, episode.worker, episode.request_id)
+            return None
+        if task := self._start_release(session, episode):
+            await asyncio.shield(task)
+        self._forget(session, episode)
+        return {"turns": episode.turns} if finish else None
+
+    def status(self) -> dict:
+        self._expire()
+        return {"workers": {
+            worker_id: {
+                **worker.ready.model_dump(), "accepting": worker.accepting, "failed": worker.failed,
+                "active_trajectories": worker.reserved,
+                "in_flight": sum(episode.worker is worker and episode.request_id is not None
+                                 for episode in self.episodes.values()),
+            } for worker_id, worker in self.workers.items()
+        }, "trajectories": len(self.episodes)}
+
+    async def get_weight_versions(self, **_kwargs):
+        return {worker.ready.url: worker.ready.version for worker in self.workers.values() if worker.accepting}
+
+    async def list_models(self):
+        return {"object": "list", "data": [{"id": "proxy-model", "object": "model"}]}
+
+    async def close(self) -> None:
+        for worker in self.workers.values():
+            worker.accepting = False
+        await asyncio.gather(*(self.drop(session) for session in list(self.episodes)))
+        if self.worker_api is not None:
+            await self.worker_api.close()
+        await super().close()
+
+
+def add_hybrid_routes(app: FastAPI, pool: HybridRouterClient) -> None:
+    def require_token(authorization: str = Header(default="")) -> None:
+        if not hmac.compare_digest(authorization.encode(), f"Bearer {pool.token}".encode()):
+            raise HTTPException(401, "Invalid hybrid pool credentials")
+
+    router = APIRouter(prefix="/hybrid", dependencies=[Depends(require_token)])
+
+    @router.put("/workers/{worker_id}", status_code=204)
+    async def open_worker(worker_id: WorkerID, ready: WorkerReady):
+        pool.open_worker(worker_id, ready)
+
+    @router.put("/cohort", status_code=204)
+    async def open_cohort(cohort: Cohort):
+        pool.open_cohort(cohort)
+
+    @router.post("/cohort/drain")
+    async def close_cohort():
+        return await pool.close_cohort(timeout=1200)
+
+    @router.post("/drain")
+    async def drain(request: DrainRequest):
+        if pool.atomic_cohort:
+            raise HTTPException(409, "Drain the whole synchronous cohort")
+        return await pool.drain(request)
+
+    @router.get("/status")
+    async def status():
+        return pool.status()
+
+    @router.put("/trajectories/{session}")
+    async def register(session: TrajectoryID, target: RolloutTarget):
+        pool.register(session, target)
+        return {"target": target.model_dump()}
+
+    @router.post("/trajectories/{session}/finish")
+    async def finish(session: TrajectoryID):
+        return await pool.drop(session, finish=True)
+
+    @router.delete("/trajectories/{session}", status_code=204)
+    async def drop(session: TrajectoryID):
+        await pool.drop(session)
+
+    app.include_router(router)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", help="Mac generation worker origin, when participating")
+    parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--capture-native", type=Path)
+    parser.add_argument("--model", choices=PROFILES, default=QWEN3)
+    parser.add_argument("--context-length", type=int)
+    parser.add_argument("--request-timeout", type=float, default=175)
+    parser.add_argument("--admission-timeout", type=float, default=600)
+    parser.add_argument("--trajectory-timeout", type=float, default=TRAJECTORY_TIMEOUT)
+    args = parser.parse_args()
+    if not all(math.isfinite(value) and value > 0 for value in (
+        args.request_timeout, args.admission_timeout, args.trajectory_timeout,
+    )):
+        parser.error("Generation timeouts must be positive and finite")
+    strict = synchronous_rollouts()
+    origins = None
+    if uses_spark_disk_workers():
+        origins = json.loads(os.environ["DIYRL_SPARK_DISK_WORKERS"])
+        if args.worker:
+            mac_id = os.environ["DIYRL_MAC_WORKER_ID"]
+            if mac_id in origins:
+                parser.error("Mac and Spark workers must have distinct IDs")
+            origins[mac_id] = args.worker
+    router_origin = f"http://127.0.0.1:{args.port}"
+    pool = HybridRouterClient(
+        args.worker, args.token_file.read_text().strip(), capture=args.capture_native,
+        request_timeout=args.request_timeout, admission_timeout=args.admission_timeout,
+        trajectory_timeout=args.trajectory_timeout, cohort_origins=origins, individual_admission=not strict,
+        require_exact_policy=strict, router_origin=router_origin,
+    )
+    app = tito_app(
+        args.worker or router_origin, pool, args.checkpoint, local_parsers=True, model=args.model,
+        context_length=args.context_length, partial_rollout=not strict, max_partial_rollout_preempts=None if strict else 1,
+    )
+    add_hybrid_routes(app, pool)
+    uvicorn.run(app, host="127.0.0.1", port=args.port)
+
+
+if __name__ == "__main__":
+    main()

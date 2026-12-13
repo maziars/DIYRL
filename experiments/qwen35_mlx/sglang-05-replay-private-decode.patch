@@ -1,0 +1,65 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 6478c0c..8079ba8 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1106,8 +1106,15 @@ class MlxModelRunner:
+         if req is not None:
+             prompt_end = min(prompt_end, len(req.origin_input_ids))
+         last_boundary = prompt_end // step * step
+-        for start in range(0, len(new_tokens), step):
+-            ids = new_tokens[start : start + step]
++        prefill_count = len(new_tokens)
++        if self._single_row_hybrid_decode and req is not None and req.retraction_count:
++            # A resumed episode originally processed its prompt via canonical
++            # prefill, then used private one-token decode for every emitted ID.
++            if prefix_len > prompt_end:
++                raise RuntimeError("Retracted request matched a decoded prefix")
++            prefill_count = prompt_end - prefix_len
++        for start in range(0, prefill_count, step):
++            ids = new_tokens[start : min(start + step, prefill_count)]
+             end = start + len(ids)
+             final = end == len(new_tokens)
+             token, logprobs = self._forward_lazy_token(
+@@ -1119,6 +1126,22 @@ class MlxModelRunner:
+             if not self.disable_radix_cache and prefix_len + end == last_boundary:
+                 self._store_tracked_auxiliary_state(req, cache, last_boundary)
+ 
++        if prefill_count < len(new_tokens):
++            self._req_pool_idx[req_id] = req_pool_idx
++            try:
++                for i in range(prefill_count, len(new_tokens)):
++                    logits = self._decode_with_hybrid_batching(
++                        [cache], mx.array([[new_tokens[i]]], dtype=mx.int32), [req_id]
++                    )
++                    if i + 1 < len(new_tokens):
++                        mx.eval(*self.cache_state_arrays([cache]))
++                edits = edit_row[None, :] if edit_row is not None else None
++                token, logprobs = self._select_tokens_with_logprobs(
++                    logits, [req_id], [cache], edits, logprob_spec
++                )
++            finally:
++                # Commit the request row in prefill_finalize just as for a miss.
++                self._req_pool_idx.pop(req_id, None)
+         if not self.disable_radix_cache:
+             self._sync_new_kv_to_pool(cache, prefix_len, new_slots)
+         return MlxPendingPrefill(
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index f913abe..d2d1cd4 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1766,6 +1766,15 @@ class Req(ReqDllmMixin):
+     def _compute_max_prefix_len(self, input_len: int) -> int:
+         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
+         max_prefix_len = input_len - 1
++        if (
++            self.retraction_count
++            and envs.SGLANG_USE_MLX.get()
++            and envs.SGLANG_MLX_HYBRID_PREFILL_STEP.get()
++            and envs.SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE.get()
++        ):
++            # An independent prompt can contain this request's emitted tokens.
++            # Its prefill state is incompatible with the interrupted decode.
++            max_prefix_len = min(max_prefix_len, len(self.origin_input_ids))
+         if (
+             self.dllm_config is not None
+             and self.dllm_config.requires_separate_context_encoding

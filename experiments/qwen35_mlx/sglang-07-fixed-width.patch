@@ -1,0 +1,170 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 3b7668a..1cf0e26 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1117,6 +1117,7 @@ class Envs:
+     SGLANG_MLX_HYBRID_PREFILL_STEP = EnvInt(0)
+     SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE = EnvBool(False)
+     SGLANG_MLX_QWEN35_ROW_SDPA = EnvBool(False)
++    SGLANG_MLX_QWEN35_DECODE_WIDTH = EnvInt(0)
+ 
+     # ===================================================================
+     # Ascend NPU
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 213e99f..a8d1c37 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -239,7 +239,10 @@ class MLXAttentionWrapper(nn.Module):
+     def _batched_decode(self, x: mx.array, ctx: BatchedDecodeContext) -> mx.array:
+         inner = self._inner
+         layer_idx = self._layer_idx
+-        B = ctx.batch_size
++        B = x.shape[0]
++        padding = B - ctx.batch_size
++        if padding and (padding < 0 or not self._row_sdpa or ctx.aot.rope is not None):
++            raise ValueError("Inert decode rows require true-length SDPA with native RoPE")
+         n_heads = self._n_heads
+         n_kv_heads = self._n_kv_heads
+ 
+@@ -279,7 +282,7 @@ class MLXAttentionWrapper(nn.Module):
+         values = values.transpose(0, 2, 1, 3)
+ 
+         # Vectorized RoPE with per-batch offsets (cached on the context).
+-        offsets = ctx.offsets
++        offsets = mx.pad(ctx.offsets, (0, padding)) if padding else ctx.offsets
+         cache_idx = ctx.attention_pool_index_by_layer[layer_idx]
+         window = self._window_size
+ 
+@@ -314,7 +317,7 @@ class MLXAttentionWrapper(nn.Module):
+         all_k = []
+         all_v = []
+ 
+-        for i in range(B):
++        for i in range(ctx.batch_size):
+             layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
+ 
+             k_all, v_all = layer_caches[i].get_kv(window)
+@@ -339,6 +342,8 @@ class MLXAttentionWrapper(nn.Module):
+ 
+         if self._row_sdpa:
+             output = mx.concatenate(row_outputs, axis=0)
++            if padding:
++                output = mx.pad(output, ((0, padding), (0, 0), (0, 0), (0, 0)))
+         else:
+             keys_b = mx.concatenate(all_k, axis=0)
+             values_b = mx.concatenate(all_v, axis=0)
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 8079ba8..f7c314d 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -162,6 +162,7 @@ class MlxModelRunner:
+     _trunk = None
+     _canonical_step = 0
+     _single_row_hybrid_decode = False
++    _fixed_decode_width = 0
+     _enable_sampling = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -252,6 +253,22 @@ class MlxModelRunner:
+                     "combined page/checkpoint grid, prompt-only publication and "
+                     "--chunked-prefill-size -1."
+                 )
++        self._fixed_decode_width = envs.SGLANG_MLX_QWEN35_DECODE_WIDTH.get()
++        if self._fixed_decode_width and (
++            self._fixed_decode_width < 2
++            or getattr(self.model, "model_type", "") != "qwen3_5"
++            or not self._canonical_step
++            or self._single_row_hybrid_decode
++            or not envs.SGLANG_MLX_QWEN35_ROW_SDPA.get()
++            or envs.SGLANG_MLX_USE_CUSTOM_ROPE.get()
++            or not get_schedule().max_running_requests
++            or get_schedule().max_running_requests > self._fixed_decode_width
++        ):
++            raise ValueError(
++                "Fixed-width native Qwen3.5 decode requires canonical prefill, "
++                "row SDPA, ordinary RoPE, single-row decode off, and an explicit "
++                "--max-running-requests no larger than the decode width (>= 2)."
++            )
+         if self._cache_layout.num_attention_layers == 0:
+             raise RuntimeError("MLX model has no supported attention layers")
+         if self._cache_layout.has_auxiliary_state and not hasattr(
+@@ -1107,7 +1124,11 @@ class MlxModelRunner:
+             prompt_end = min(prompt_end, len(req.origin_input_ids))
+         last_boundary = prompt_end // step * step
+         prefill_count = len(new_tokens)
+-        if self._single_row_hybrid_decode and req is not None and req.retraction_count:
++        if (
++            (self._single_row_hybrid_decode or self._fixed_decode_width)
++            and req is not None
++            and req.retraction_count
++        ):
+             # A resumed episode originally processed its prompt via canonical
+             # prefill, then used private one-token decode for every emitted ID.
+             if prefix_len > prompt_end:
+@@ -1444,6 +1465,13 @@ class MlxModelRunner:
+                 self._hybrid_decode_logits([cache], batched_input[i:i+1], [rid])
+                 for i, (cache, rid) in enumerate(zip(caches, req_ids, strict=True))
+             ], axis=0)
++        if self._fixed_decode_width:
++            padding = self._fixed_decode_width - len(caches)
++            if padding < 0:
++                raise ValueError("Real decode occupancy exceeds the fixed model width")
++            if padding:
++                # These tensor rows have no request ID, allocation, or sampler row.
++                batched_input = mx.pad(batched_input, ((0, padding), (0, 0)))
+         return self._hybrid_decode_logits(caches, batched_input, req_ids)
+ 
+     def _hybrid_decode_logits(self, caches, batched_input, req_ids):
+@@ -1474,7 +1502,7 @@ class MlxModelRunner:
+ 
+         hidden_states = self._model_norm(hidden_states)
+         logits = self._extract_logits(self._model_lm_head(hidden_states))
+-        return logits[:, -1, :]
++        return logits[:batch_size, -1, :]
+ 
+     def _decode_auxiliary_layer(
+         self,
+@@ -1490,6 +1518,8 @@ class MlxModelRunner:
+                 layer_caches,
+             )
+ 
++        if hidden_states.shape[0] != len(layer_caches):
++            raise ValueError("Fixed-width decode requires a batchable Qwen3.5 recurrent cache")
+         results = []
+         for i, cache in enumerate(layer_caches):
+             results.append(layer(hidden_states[i : i + 1], mask=None, cache=cache))
+@@ -1531,7 +1561,18 @@ class MlxModelRunner:
+         residual = hidden_states
+         normed = layer.input_layernorm(hidden_states)
+ 
++        padding = hidden_states.shape[0] - len(layer_caches)
++        if padding and not MlxModelRunner._can_fast_merge_arrays_cache(layer_caches):
++            raise ValueError("Fixed-width recurrent decode requires unpadded ArraysCache")
+         batched_cache = MlxModelRunner._merge_auxiliary_caches(layer_caches)
++        if padding:
++            # Expand only the temporary merged convolution and GDN state.
++            # extract() below commits rows belonging to the original requests.
++            batched_cache.cache = [
++                mx.pad(value, [(0, padding)] + [(0, 0)] * (value.ndim - 1))
++                if value is not None else None
++                for value in batched_cache.cache
++            ]
+         mixed = layer.linear_attn(normed, mask=None, cache=batched_cache)
+ 
+         extract = getattr(batched_cache, "extract", None)
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index d2d1cd4..3ef0c2e 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1770,7 +1770,10 @@ class Req(ReqDllmMixin):
+             self.retraction_count
+             and envs.SGLANG_USE_MLX.get()
+             and envs.SGLANG_MLX_HYBRID_PREFILL_STEP.get()
+-            and envs.SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE.get()
++            and (
++                envs.SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE.get()
++                or envs.SGLANG_MLX_QWEN35_DECODE_WIDTH.get()
++            )
+         ):
+             # An independent prompt can contain this request's emitted tokens.
+             # Its prefill state is incompatible with the interrupted decode.

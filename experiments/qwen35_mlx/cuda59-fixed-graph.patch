@@ -1,0 +1,35 @@
+--- a/python/sglang/srt/mem_cache/mamba_radix_cache.py
++++ b/python/sglang/srt/mem_cache/mamba_radix_cache.py
+@@ -371,6 +371,7 @@
+ 
+ class MambaRadixCache(BasePrefixCache):
+     DIYRL_PREFILL_GRID_VERSION = 1
++    DIYRL_FIXED_GRAPH_VERSION = 1
+ 
+     def __init__(self, params: CacheInitParams):
+         assert isinstance(
+@@ -389,11 +390,19 @@
+             if (self.canonical_chunk <= 0 or self.enable_mamba_extra_buffer
+                     or args.enable_dynamic_chunking
+                     or args.enable_mixed_chunk or not args.disable_overlap_schedule
+-                    or not args.enable_deterministic_inference or args.attention_backend != "triton"
+-                    or int(os.environ.get("SGLANG_TRITON_PREFILL_TRUNCATION_ALIGN_SIZE", "4096"))
+-                    != self.canonical_chunk):
+-                raise ValueError("Canonical hybrid prefill requires fixed positive chunks, "
+-                                 "no_buffer and deterministic Triton with its truncation aligned to the chunk")
++                    or args.attention_backend != "triton" or args.speculative_algorithm is not None
++                    or args.prefill_attention_backend not in (None, "triton")
++                    or args.decode_attention_backend not in (None, "triton")):
++                raise ValueError("Incompatible canonical prefill settings")
++            invariant_triton = (args.enable_deterministic_inference and int(
++                os.environ.get("SGLANG_TRITON_PREFILL_TRUNCATION_ALIGN_SIZE", "4096")
++            ) == self.canonical_chunk)
++            fixed_physical_width = (args.prefill_max_requests == 1 and not args.disable_cuda_graph
++                                    and not args.disable_cuda_graph_padding
++                                    and args.cuda_graph_bs == [args.max_running_requests])
++            if not (invariant_triton or fixed_physical_width):
++                raise ValueError("Use aligned deterministic Triton, or single-row prefill "
++                                 "with one padded CUDA graph matching the maximum active requests")
+ 
+         if not self.enable_mamba_extra_buffer:
+             assert (

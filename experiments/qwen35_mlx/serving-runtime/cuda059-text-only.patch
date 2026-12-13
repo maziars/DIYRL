@@ -1,0 +1,11 @@
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -2971,7 +2971,7 @@
+         parser.add_argument(
+             "--enable-multimodal",
+             default=ServerArgs.enable_multimodal,
+-            action="store_true",
++            action=argparse.BooleanOptionalAction,
+             help="Enable the multimodal functionality for the served model. If the model being served is not multimodal, nothing will happen",
+         )
+         parser.add_argument(

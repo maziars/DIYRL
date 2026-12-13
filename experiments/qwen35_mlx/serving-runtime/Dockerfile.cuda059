@@ -1,0 +1,65 @@
+# Public linux/arm64 manifest of lmsysorg/sglang:v0.5.9-cu130.
+FROM lmsysorg/sglang@sha256:2a4de239c214fb97c53a2933602f3b30c3307a31a6dd1fbeb9db9f9e963d409d AS upstream
+
+FROM upstream AS wheels
+COPY serving-runtime/cuda059-wheels.txt /tmp/pins.txt
+RUN mkdir -p /tmp/install /tmp/unpacked \
+    && python3 -m pip --isolated download --index-url https://pypi.org/simple \
+        --no-deps --only-binary=:all: --require-hashes -r /tmp/pins.txt -d /tmp/install
+RUN --mount=type=bind,source=serving-runtime/retag-cusparselt.sh,target=/tmp/retag.sh sh /tmp/retag.sh 0.8.0 20de6b36cbbf5753b26826eec753a2005608e14cbc3bfdd4681138098be86941
+
+FROM upstream AS canonical
+RUN --mount=type=bind,from=wheels,source=/tmp/install,target=/wheels \
+    python3 -m pip install --no-compile --no-deps --no-index --force-reinstall /wheels/*.whl \
+    && python3 -m pip check
+# Use the already installed SGLang so both editable and wheel-based images
+# reach the same module. Reject any change to the expected upstream file.
+RUN --mount=type=bind,source=cuda59-prefill-grid.patch,target=/tmp/canonical.patch \
+    set -eu; \
+    cache="$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("sglang").origin).parent / "srt/mem_cache/mamba_radix_cache.py")')"; \
+    echo "4f395d827c08a111134bd8ae7d54e3db3311c97c2065c64451d19abe7559a6cd  $cache" | sha256sum -c -; \
+    patch --forward --fuzz=0 "$cache" /tmp/canonical.patch; \
+    grep -Fxq '    DIYRL_PREFILL_GRID_VERSION = 1' "$cache"; \
+    python3 -m py_compile "$cache"; \
+    python3 -m pip check
+
+# Keep vision-mode cuDNN compatibility checks intact. The native runtime honors
+# enable_multimodal=False, but the released CLI only exposes the positive form.
+RUN --mount=type=bind,source=serving-runtime/cuda059-text-only.patch,target=/tmp/text.patch \
+    set -eu; \
+    args="$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("sglang").origin).parent / "srt/server_args.py")')"; \
+    echo "dd5035cadf7ce606a536c762c737e678b0931fea13ee58edeaa700571a35fd43  $args" | sha256sum -c -; \
+    patch --forward --fuzz=0 "$args" /tmp/text.patch; \
+    python3 -m py_compile "$args"
+
+# The same image supports standard CUDA kernels through fixed-width decode.
+FROM canonical AS standard
+RUN --mount=type=bind,source=cuda59-fixed-graph.patch,target=/tmp/fixed-graph.patch \
+    set -eu; \
+    cache="$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("sglang").origin).parent / "srt/mem_cache/mamba_radix_cache.py")')"; \
+    grep -Fxq '    DIYRL_PREFILL_GRID_VERSION = 1' "$cache"; \
+    patch --forward --fuzz=0 "$cache" /tmp/fixed-graph.patch; \
+    echo "62dd0e461aec49017df37f424eecdd83af0cab3738914c17933d24c50e0b23a5  $cache" | sha256sum -c -; \
+    grep -Fxq '    DIYRL_FIXED_GRAPH_VERSION = 1' "$cache"; \
+    python3 -m py_compile "$cache"; \
+    python3 -m pip check
+
+FROM standard AS guarded
+# Publish successful scores only for turns completed without a native retraction.
+RUN --mount=type=bind,source=cuda59-retraction-guard.patch,target=/tmp/retraction-guard.patch \
+    set -eu; \
+    package="$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("sglang").origin).parent)')"; \
+    cd "$package"; \
+    manager=srt/managers/tokenizer_manager.py; \
+    http=srt/entrypoints/http_server.py; \
+    communicator=srt/managers/tokenizer_communicator_mixin.py; \
+    echo "39fa8cadf2393e3a880d3ba41514c2b064d4d79d5840b3137c447eb130335fcc  $manager" | sha256sum -c -; \
+    echo "5752ea692acf9535fde27d759700e720fd2a22087f6b4adbc7f1fa133e03289d  $communicator" | sha256sum -c -; \
+    echo "b0df9e3ab86881ca285da7229fd407cfb7b269ae6c48f089874c201845f665ad  $http" | sha256sum -c -; \
+    patch --forward --fuzz=0 -p3 < /tmp/retraction-guard.patch; \
+    echo "d77652a5853fd5fca3f9ff524199c6ec716c4d61420890f56fe236609d45f760  $manager" | sha256sum -c -; \
+    echo "92116f3dc6ac626b233fc39bc47bb43865c0a6166a9388454c3ee58035c91c56  $communicator" | sha256sum -c -; \
+    echo "d635a74680b7accf3503e34414789c6b4b6724bbcba4b8ce6fbb66424504b632  $http" | sha256sum -c -; \
+    grep -Fxq '    DIYRL_RETRACTION_GUARD_VERSION = 2' "$manager"; \
+    python3 -m py_compile "$manager" "$communicator" "$http"; \
+    python3 -m pip check

@@ -1,0 +1,241 @@
+"""Publish to verified Spark and Studio workers and reclaim Spark memory for training."""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+from time import monotonic
+
+from .protocol import checkpoint_manifest, manifest_digest, validate_generation
+from .publish import publish, verified_mac_status, worker_client
+
+
+class JointPhaseSwap:
+    def __init__(self, spark_pool, routing, mac_id, mac_origin, mac_slots, spark_slots, *, verify_serving_profile):
+        if not 1 <= len(spark_pool.origins) <= 2 or mac_id in spark_pool.origins:
+            raise ValueError("Expected one or two distinct Spark workers")
+        if bool(mac_origin) != bool(mac_id) or bool(mac_origin) != (mac_slots > 0):
+            raise ValueError("A configured Studio needs an origin, worker identity and generation slots")
+        self.sparks = spark_pool
+        self.routing = routing
+        self.mac_id = mac_id
+        self.mac_origin = mac_origin.rstrip("/") if mac_origin else None
+        self.mac_slots = mac_slots
+        self.spark_slots = spark_slots
+        self.verify_serving_profile = verify_serving_profile
+        self.pids = None
+        self.weight_files = None
+        self.admitted_backends = set()
+
+    @classmethod
+    def from_env(cls, *, verify_serving_profile):
+        from .spark_disk_pool import SparkDiskPool
+
+        routing = worker_client(os.environ["DRESSAGE_PROXY_URL"], Path(os.environ["DIYRL_GENERATION_TOKEN_FILE"]))
+        return cls(SparkDiskPool.from_env(), routing, os.environ.get("DIYRL_MAC_WORKER_ID"),
+                   os.environ.get("DIYRL_GENERATION_WORKER"), int(os.environ.get("DIYRL_MAC_GENERATION_SLOTS", "0")),
+                   int(os.environ["DIYRL_SPARK_GENERATION_SLOTS"]), verify_serving_profile=verify_serving_profile)
+
+    def require_idle(self, rollout_id, record):
+        started = monotonic()
+        state = self.routing.get("/hybrid/status").raise_for_status().json()
+        if state["trajectories"] or any(w["accepting"] or w["in_flight"] or w["active_trajectories"]
+                                       for w in state["workers"].values()):
+            raise RuntimeError("The rollout proxy is already serving a generation cohort")
+        record("cohort_idle", started, rollout_id, workers=self.sparks.require_idle())
+
+    def _drain_cohort(self):
+        drained = self.routing.post("/hybrid/cohort/drain", timeout=1260).raise_for_status().json()
+        if drained["trajectories"] or any(w["accepting"] or w["in_flight"] or w["active_trajectories"]
+                                          for w in drained["workers"].values()):
+            raise RuntimeError("The generation cohort has outstanding admissions")
+
+    def _release_sparks(self):
+        released = self.sparks.release()
+        if set(released) != set(self.sparks.origins) or any(
+            receipt.get("worker_id") != name or receipt.get("state") != "released"
+            or receipt.get("child_pid") is not None or receipt.get("after", {}).get("serving_process_count") != 0
+            for name, receipt in released.items()
+        ):
+            raise RuntimeError("All configured Spark sidecars must confirm native process exit before training")
+        return released
+
+    def release(self, rollout_id, record):
+        started = monotonic()
+        self._drain_cohort()
+        record("cohort_drain", started, rollout_id)
+        started = monotonic()
+        released = self._release_sparks()
+        record("spark_process_release", started, rollout_id, workers=released)
+
+    def enter_training(self, actor, rollout_id, record):
+        self.release(rollout_id, record)
+        self._restore_optimizer(actor, rollout_id, record)
+
+    def _restore_optimizer(self, actor, rollout_id, record):
+        started = monotonic()
+        ranks = actor.phaseswap_reload()
+        if len(ranks) != len(self.sparks.origins):
+            raise RuntimeError("Every configured Spark learner rank must acknowledge optimizer restore")
+        record("spark_optimizer_reload", started, rollout_id, ranks=ranks)
+
+    def _drain_backend(self, backend):
+        if backend not in self.admitted_backends:
+            return None
+        result = self.routing.post("/hybrid/drain", json={"backend": backend, "timeout": 1200},
+                                   timeout=1260).raise_for_status().json()
+        if result.get("backend") != backend:
+            raise RuntimeError(f"Unexpected drain receipt for {backend}")
+        self.admitted_backends.discard(backend)
+        return result
+
+    def drain_sparks(self, rollout_id, record):
+        started = monotonic()
+        result = self._drain_backend("cuda")
+        if result is not None:
+            record("spark_drain", started, rollout_id, result=result)
+
+    def enter_training_after_drain(self, actor, rollout_id, record):
+        if "cuda" in self.admitted_backends:
+            raise RuntimeError("Drain Spark admission before restoring optimizer memory")
+        if self.sparks.target is not None:
+            started = monotonic()
+            released = self._release_sparks()
+            record("spark_process_release", started, rollout_id, workers=released)
+            self._restore_optimizer(actor, rollout_id, record)
+
+    def _admit(self, workers):
+        for name, worker in workers.items():
+            # A lost HTTP response can follow successful registration. Drain on every attempted PUT.
+            self.admitted_backends.add(worker["backend"])
+            self.routing.put(f"/hybrid/workers/{name}", json=worker).raise_for_status()
+
+    def _mac_worker(self, http, mac, version, digest, context):
+        mac_status = verified_mac_status(http, mac, self.verify_serving_profile)
+        if (mac_status["worker_id"] != self.mac_id or mac_status.get("slots", 0) < self.mac_slots
+                or mac_status.get("context_length", 0) < context
+                or min(mac_status.get("max_input_tokens") or 0, mac_status.get("max_context_tokens") or 0) <= 0):
+            raise RuntimeError("Mac worker identity, serving layout or capacity changed")
+        pids = (mac.get("child_pid"), mac.get("scheduler_pid"))
+        if ((self.pids is not None and self.pids != pids)
+                or mac.get("version") != version or mac.get("manifest_sha256") != digest):
+            raise RuntimeError("The Studio did not confirm this manifest with its resident MLX process")
+        self.pids = pids
+        return {self.mac_id: {"backend": "mac", "url": self.mac_origin, "slots": self.mac_slots,
+                              "native_version": version, "version": version,
+                              "max_context_tokens": min(context, mac_status["max_context_tokens"]),
+                              "max_input_tokens": mac_status["max_input_tokens"]}}
+
+    def _spark_workers(self, sparks, version, digest):
+        if set(sparks) != set(self.sparks.origins):
+            raise RuntimeError("Missing or duplicate physical workers in the publication cohort")
+        workers = {}
+        for name, receipt in sparks.items():
+            if (receipt.get("worker_id") != name or receipt.get("url") != self.sparks.origins[name]
+                    or receipt.get("version") != version or receipt.get("native_version") != version
+                    or receipt.get("manifest_sha256") != digest or receipt.get("slots", 0) < self.spark_slots
+                    or min(receipt.get("max_context_tokens", 0), receipt.get("max_input_tokens", 0)) <= 0):
+                raise RuntimeError(f"Spark {name} failed to confirm the expected policy, identity or capacity")
+            self.verify_serving_profile("cuda", name, receipt)
+            workers[name] = {"backend": "cuda", "slots": self.spark_slots, **{k: receipt[k] for k in
+                             ("url", "version", "native_version", "max_context_tokens", "max_input_tokens")}}
+        return workers
+
+    @staticmethod
+    def _probe(http, workers, version, timeout):
+        # Check selected IDs, scores and the native version on each authenticated data-plane endpoint.
+        probe = {"input_ids": [17, 18], "return_logprob": True, "logprob_start_len": -1,
+                 "sampling_params": {"temperature": 0, "max_new_tokens": 1}}
+        samples = {}
+        for name, worker in workers.items():
+            request = {**probe, "rid": f"diyrl-publish-{version}-{name}"}
+            result = http.post(f"{worker['url']}/policies/{version}/generate", json=request, timeout=timeout)
+            body = result.raise_for_status().json()
+            validate_generation(body, 2, version)
+            samples[name] = {"token": body["output_ids"][0], "logprob": body["meta_info"]["output_token_logprobs"][0][0]}
+        return samples
+
+    def activate(self, actor, http, path, version, context, timeout, rollout_id, record, *,
+                 asynchronous=False, use_sparks=True, admit=True):
+        if asynchronous and not self.mac_origin:
+            raise ValueError("Async lookahead requires a generator available during training")
+        if not asynchronous and not (use_sparks and admit):
+            raise ValueError("Synchronous publication requires the complete cohort")
+        started = monotonic()
+        manifest = checkpoint_manifest(path, version, context)
+        digest = manifest_digest(manifest)
+        current = {n: f.sha256 for n, f in manifest.files.items() if n.endswith(".safetensors")}
+        changed = self.weight_files is not None and current != self.weight_files
+        record("cohort_manifest", started, rollout_id, manifest_sha256=digest, weight_files=len(current),
+               policy_weights_changed=changed, previous_policy_available=self.weight_files is not None)
+
+        if use_sparks:
+            started = monotonic()
+            ranks = actor.phaseswap_evict()
+            if len(ranks) != len(self.sparks.origins):
+                raise RuntimeError("Every configured Spark learner must release optimizer memory before CUDA startup")
+            record("spark_optimizer_evict", started, rollout_id, ranks=ranks)
+
+        def prepare_sparks():
+            receipts = self.sparks.activate(path, manifest)
+            workers = self._spark_workers(receipts, version, digest)
+            probes = self._probe(http, workers, version, timeout)
+            if asynchronous and admit:
+                self._admit(workers)
+            return receipts, workers, probes
+
+        def drain_mac():
+            started = monotonic()
+            result = self._drain_backend("mac")
+            if result is not None:
+                record("mac_pool_drain", started, rollout_id, result=result)
+
+        started = monotonic()
+        studio = {}
+        if self.mac_origin:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(prepare_sparks) if use_sparks else None
+                staging = {"before_activate": drain_mac} if asynchronous else {}
+                mac = publish(http, path, version, context, activation_timeout=timeout, manifest=manifest, **staging)
+                workers = self._mac_worker(http, mac, version, digest, context)
+                probes = self._probe(http, workers, version, timeout)
+                if asynchronous and admit:
+                    self._admit(workers)
+                sparks, spark_workers, spark_probes = future.result() if future is not None else ({}, {}, {})
+            workers.update(spark_workers)
+            probes.update(spark_probes)
+            studio = {**mac, "routing_slots": self.mac_slots if admit else 0}
+        else:
+            sparks, workers, probes = prepare_sparks()
+        if not asynchronous:
+            self.routing.put("/hybrid/cohort", json={"version": version, "manifest_sha256": digest,
+                                                     "workers": workers}).raise_for_status()
+        self.weight_files = current
+        spark_receipts = {name: {**receipt, "routing_slots": self.spark_slots if admit else 0}
+                          for name, receipt in sparks.items()}
+        record("cohort_publish", started, rollout_id, manifest_sha256=digest, version=version,
+               workers=spark_receipts, studio=studio, data_plane_probes=probes)
+        return {"version": version, "manifest_sha256": digest, **studio, "workers": workers, "data_plane_probes": probes}
+
+    def close(self, *, completed_actor=None, rollout_id=None, record=None, asynchronous=False):
+        try:
+            if not asynchronous and self.sparks.target is None:
+                return
+            released = None
+            try:
+                if asynchronous:
+                    try:
+                        self._drain_backend("mac")
+                    finally:
+                        self._drain_backend("cuda")
+                else:
+                    self._drain_cohort()
+            finally:
+                # Close any sidecars even when the router drain or a partial admission failed.
+                if self.sparks.target is not None:
+                    started = monotonic()
+                    released = self._release_sparks()
+            if completed_actor is not None and released is not None:
+                record("spark_process_release", started, rollout_id, workers=released, terminal=True)
+                self._restore_optimizer(completed_actor, rollout_id, record)
+        finally:
+            self.routing.close()

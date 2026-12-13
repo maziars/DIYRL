@@ -1,0 +1,107 @@
+from contextlib import redirect_stderr
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from diyrl.generation.qwen35_serving import cache_options, check_model, main
+from diyrl.generation.worker import CheckpointCache, MacSGLang
+
+
+class ServingProfileTests(unittest.TestCase):
+    def test_profile_keeps_batched_decode_and_overrides_incompatible_fusion(self):
+        flags, env = cache_options("mlx", 64, 16)
+        self.assertNotIn("--disable-radix-cache", flags)
+        self.assertEqual(env["SGLANG_MLX_QWEN35_ROW_SDPA"], "1")
+        self.assertEqual(env["SGLANG_MLX_QWEN35_DECODE_WIDTH"], "16")
+        self.assertEqual(env["SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE"], "0")
+        self.assertEqual(env["SGLANG_MLX_FUSE_SWIGLU"], "0")
+        with self.assertRaises(ValueError):
+            cache_options("mlx", 65, 16)
+        with self.assertRaises(ValueError):
+            cache_options("mlx", 64, 17)
+
+    def test_cuda_uses_one_capture_for_heterogeneous_request_widths(self):
+        flags, _ = cache_options("cuda", 256, 16)
+        self.assertEqual(flags[flags.index("--cuda-graph-bs") + 1], "16")
+        self.assertIn("--no-enable-multimodal", flags)
+        with self.assertRaises(ValueError):
+            cache_options("cuda", 256, 4)
+
+    def test_standard_compute_limits_only_prefill_admission(self):
+        flags, env = cache_options("cuda", 256, 16, cuda_kernels="standard")
+        self.assertEqual(flags[flags.index("--attention-backend") + 1], "triton")
+        self.assertEqual(flags[flags.index("--prefill-max-requests") + 1], "1")
+        self.assertEqual(flags[flags.index("--cuda-graph-bs") + 1], "16")
+        self.assertNotIn("--enable-deterministic-inference", flags)
+        self.assertEqual(env, {"SGLANG_DIYRL_CANONICAL_PREFILL": "1"})
+        with self.assertRaises(ValueError):
+            cache_options("mlx", 256, 16, cuda_kernels="standard")
+
+    def test_cuda_launcher_refuses_an_old_guard_even_with_a_fixed_graph(self):
+        manager = SimpleNamespace(DIYRL_RETRACTION_GUARD_VERSION=1)
+        cache = SimpleNamespace(DIYRL_PREFILL_GRID_VERSION=1, DIYRL_FIXED_GRAPH_VERSION=1)
+        modules = {
+            "sglang.srt.managers.tokenizer_manager": SimpleNamespace(TokenizerManager=manager),
+            "sglang.srt.mem_cache.mamba_radix_cache": SimpleNamespace(MambaRadixCache=cache),
+        }
+        args = ["serve", "--backend", "cuda", "--cuda-kernels", "standard", "--prefill-block", "256",
+                "--weight-version", "test", "--model-path", "."]
+        with (patch.dict(sys.modules, modules), patch.dict(os.environ), patch.object(sys, "argv", args),
+              patch("diyrl.generation.qwen35_serving.check_model"),
+              patch("diyrl.generation.qwen35_serving.version", return_value="0.5.9"),
+              patch.object(os, "execv") as launch):
+            error = StringIO()
+            with redirect_stderr(error), self.assertRaises(SystemExit) as failed:
+                main()
+            self.assertEqual(failed.exception.code, 2)
+            self.assertIn("retraction guard v2", error.getvalue())
+            launch.assert_not_called()
+            manager.DIYRL_RETRACTION_GUARD_VERSION = 2
+            main()
+            launch.assert_called_once()
+
+    def test_incompatible_assets_fail_before_cold_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            config = {"model_type": "qwen3_5_text", "hidden_size": 2560, "dtype": "bfloat16"}
+            for delta in ({"dtype": "float16"}, {"quantization_config": {}}, {"model_type": "qwen3"}):
+                (path / "config.json").write_text(json.dumps({"text_config": dict(config, **delta)}))
+                with self.assertRaises(ValueError):
+                    check_model(path)
+            (path / "config.json").write_text(json.dumps({"text_config": config}))
+            check_model(path)
+            (path / "hf_quant_config.json").touch()
+            with self.assertRaises(ValueError):
+                check_model(path)
+
+
+class RunnerReadbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrong_cache_profile_fails_even_with_reload_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = MacSGLang(CheckpointCache(Path(tmp)), Path("python"), 16, 2048, 10, qwen35_prefill_block=64)
+            worker.url = "http://native"
+            await worker.http.aclose()
+            plugin = {"pid": 7, "reload": True, "reclaim": True, "prefill_block": 64, "decode_width": 1}
+            worker.http = httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"internal_states": [{"diyrl_mlx": plugin}]})
+            ))
+            try:
+                with self.assertRaisesRegex(RuntimeError, "cache profile"):
+                    await worker._plugin_pid()
+                plugin["decode_width"] = 16
+                with self.assertRaisesRegex(RuntimeError, "admission limits"):
+                    await worker._plugin_pid()
+                plugin.update(max_input_tokens=2041, max_context_tokens=2046)
+                self.assertEqual(await worker._plugin_pid(), 7)
+                self.assertEqual(worker.native_profile, {"qwen35_prefill_block": 64, "decode_width": 16,
+                                                        "max_input_tokens": 2041, "max_context_tokens": 2046})
+            finally:
+                await worker.close()

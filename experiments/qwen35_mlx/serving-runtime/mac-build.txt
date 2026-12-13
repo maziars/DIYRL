@@ -1,0 +1,4 @@
+setuptools==84.2.1
+setuptools-rust==1.14.0
+setuptools-scm==10.3.4
+wheel==0.48.0

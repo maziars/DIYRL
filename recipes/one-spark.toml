@@ -1,0 +1,9 @@
+# This Spark generates and trains synchronously. Use the IPv4 address supplied to `ray start --head`.
+head_ip = "192.0.2.10"
+trainer_nodes = 1
+
+# Read only when Qwen3.5-4B generates on a Spark.
+generation_token_file = "/run/secrets/diyrl-generation"
+# Replace the key with the trainer hostname and sidecar --worker-id.
+[spark_disk_workers]
+spark-a = "http://192.0.2.10:29806"

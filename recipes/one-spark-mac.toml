@@ -1,0 +1,13 @@
+# The Spark and Mac both generate. The Mac can collect one batch ahead during training.
+head_ip = "192.0.2.10"
+trainer_nodes = 1
+generation_worker = "http://192.0.2.20:8910"
+generation_token_file = "/run/secrets/diyrl-generation"
+
+# Used only with --environments mac. This endpoint may be on a different Mac.
+environment_worker = "http://192.0.2.20:8900"
+environment_token_file = "/run/secrets/diyrl-environment"
+
+# Used with Qwen3.5-4B. Replace the key with the trainer hostname and sidecar --worker-id.
+[spark_disk_workers]
+spark-a = "http://192.0.2.10:29806"

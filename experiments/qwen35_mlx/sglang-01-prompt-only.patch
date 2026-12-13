@@ -1,0 +1,68 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 10eee80..19ed0d9 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1113,6 +1113,7 @@ class Envs:
+     SGLANG_MLX_CLEAR_CACHE_STEPS = EnvInt(256)
+     # MLX buffer-cache cap in GB.
+     SGLANG_MLX_CACHE_LIMIT_GB = EnvFloat(None)
++    SGLANG_MLX_HYBRID_PROMPT_ONLY = EnvBool(False)
+ 
+     # ===================================================================
+     # Ascend NPU
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+index 5eefce5..58dba60 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+@@ -15,6 +15,7 @@ from typing import Any, Iterable, Iterator, Optional
+ import mlx.core as mx
+ import torch
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.mem_cache.base_prefix_cache import (
+     EvictParams,
+     InsertResult,
+@@ -384,6 +385,15 @@ class MlxAuxiliaryStateComponent(MambaComponent):
+         auxiliary_value, uses_track_slot = self._tracked_value(req)
+         setattr(insert_params, "mlx_auxiliary_state_uses_track_slot", uses_track_slot)
+ 
++        if envs.SGLANG_MLX_HYBRID_PROMPT_ONLY.get():
++            # Never bind an aligned/truncated key to a live state at a later
++            # position (including a retracted request's decoded history).
++            if (
++                not uses_track_slot
++                or cache_len > min(token_ids_len, len(req.origin_input_ids))
++                or cache_len % self.mamba_checkpoint_grid
++            ):
++                return 0
+         if auxiliary_value is None:
+             return 0 if is_finished else None
+ 
+diff --git a/python/sglang/srt/hardware_backend/mlx/tp_worker.py b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+index fad0aaa..7823a49 100644
+--- a/python/sglang/srt/hardware_backend/mlx/tp_worker.py
++++ b/python/sglang/srt/hardware_backend/mlx/tp_worker.py
+@@ -19,6 +19,7 @@ from typing import Optional
+ import mlx.core as mx
+ import torch
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.hardware_backend.mlx.model_runner import (
+     MlxPendingDecode,
+     MlxPendingExtend,
+@@ -172,10 +173,11 @@ class MlxTpModelWorker(TpModelWorker):
+         """Write the request's MLX state to the pool at the scheduler's radix
+         insert point, while the request still owns its req_to_token row."""
+         if self._mlx_runner.has_request(req.rid):
+-            self._mlx_runner.store_auxiliary_state_for_request(req.rid)
+-            # Prefer the just-snapshotted live auxiliary state for the final
+-            # insert. Any older tracked slot is released during component cleanup.
+-            req.kv.mamba_last_track_seqlen = None
++            # A decode-produced state is still valid for this request. Only
++            # the tracked prefill snapshot may be published in prompt-only mode.
++            if not envs.SGLANG_MLX_HYBRID_PROMPT_ONLY.get():
++                self._mlx_runner.store_auxiliary_state_for_request(req.rid)
++                req.kv.mamba_last_track_seqlen = None
+             self._mlx_runner.release_request_row(req.rid, req.owned_kv_len())
+ 
+     def _drop_state_if_retracted(self, req: Req) -> None:

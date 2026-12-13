@@ -1,0 +1,66 @@
+--- a/python/sglang/srt/mem_cache/mamba_radix_cache.py
++++ b/python/sglang/srt/mem_cache/mamba_radix_cache.py
+@@ -20,6 +20,7 @@
+ """
+ 
+ import heapq
++import os
+ from collections import defaultdict
+ from functools import partial
+ from typing import TYPE_CHECKING, List, Optional, Tuple
+@@ -369,6 +370,8 @@
+ 
+ 
+ class MambaRadixCache(BasePrefixCache):
++    DIYRL_PREFILL_GRID_VERSION = 1
++
+     def __init__(self, params: CacheInitParams):
+         assert isinstance(
+             params.token_to_kv_pool_allocator, TokenToKVPoolAllocator
+@@ -379,6 +382,18 @@
+         self.page_size = params.page_size
+         self.disable = params.disable
+         self.enable_mamba_extra_buffer = params.enable_mamba_extra_buffer
++        self.canonical_chunk = 0
++        if os.environ.get("SGLANG_DIYRL_CANONICAL_PREFILL") == "1":
++            args = get_global_server_args()
++            self.canonical_chunk = args.chunked_prefill_size
++            if (self.canonical_chunk <= 0 or self.enable_mamba_extra_buffer
++                    or args.enable_dynamic_chunking
++                    or args.enable_mixed_chunk or not args.disable_overlap_schedule
++                    or not args.enable_deterministic_inference or args.attention_backend != "triton"
++                    or int(os.environ.get("SGLANG_TRITON_PREFILL_TRUNCATION_ALIGN_SIZE", "4096"))
++                    != self.canonical_chunk):
++                raise ValueError("Canonical hybrid prefill requires fixed positive chunks, "
++                                 "no_buffer and deterministic Triton with its truncation aligned to the chunk")
+ 
+         if not self.enable_mamba_extra_buffer:
+             assert (
+@@ -477,6 +492,13 @@
+         kv_indices = self.req_to_token_pool.req_to_token[
+             req.req_pool_idx, :kv_committed_len
+         ]
++
++        if self.canonical_chunk:
++            # The no-buffer slot holds the private live state at kv_committed_len.
++            # Serialize it only when its entire prefix was canonical prefill.
++            is_insert = (is_insert and 0 < kv_committed_len <= len(req.origin_input_ids)
++                         and kv_committed_len % self.canonical_chunk == 0
++                         and not getattr(req, "_diyrl_off_grid", False))
+ 
+         if is_insert:
+             cache_len = (
+@@ -566,6 +588,13 @@
+             return
+ 
+         token_ids = req.fill_ids
++        if self.canonical_chunk:
++            aligned = len(token_ids) % self.canonical_chunk == 0
++            if chunked and not aligned:
++                req._diyrl_off_grid = True
++            if (not aligned or len(token_ids) > len(req.origin_input_ids)
++                    or getattr(req, "_diyrl_off_grid", False)):
++                return _skip_cache_unfinished_req(req)
+         cache_len = (
+             req.mamba_last_track_seqlen
+             if self.enable_mamba_extra_buffer

@@ -1,0 +1,6 @@
+[submodule "dressage"]
+	path = upstream/dressage
+	url = https://github.com/Accio-Lab/Dressage.git
+[submodule "slime"]
+	path = upstream/slime
+	url = https://github.com/maziars/slime.git

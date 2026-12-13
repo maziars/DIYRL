@@ -1,0 +1,11 @@
+# Both Sparks generate and train synchronously. The head has the lower IPv4 address.
+head_ip = "192.0.2.10"
+trainer_nodes = 2
+
+# Read only when Qwen3.5-4B generates on the Sparks.
+generation_token_file = "/run/secrets/diyrl-generation"
+
+# These keys must match the trainer hostnames and the sidecars' --worker-id values.
+[spark_disk_workers]
+spark-a = "http://192.0.2.10:29806"
+spark-b = "http://192.0.2.11:29806"

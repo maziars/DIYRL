@@ -1,0 +1,268 @@
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -26,7 +26,7 @@
+ import threading
+ import time
+ from collections import deque
+-from contextlib import nullcontext
++from contextlib import asynccontextmanager, nullcontext
+ from datetime import datetime
+ from enum import Enum
+ from http import HTTPStatus
+@@ -188,6 +188,8 @@
+ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixin):
+     """TokenizerManager is a process that tokenizes the text."""
+ 
++    DIYRL_RETRACTION_GUARD_VERSION = 2
++
+     def __init__(
+         self,
+         server_args: ServerArgs,
+@@ -387,6 +389,10 @@
+ 
+         # Weight updates
+         # The event to notify the weight sync is finished.
++        self._guard_hybrid_turns = os.environ.get("SGLANG_DIYRL_CANONICAL_PREFILL") == "1"
++        self._hybrid_weights_verified = True
++        self._hybrid_publishing = False
++        self._published_hybrid_versions = {self.server_args.weight_version}
+         self.model_update_lock = RWLock()
+         self.model_update_result: Optional[Awaitable[UpdateWeightFromDiskReqOutput]] = (
+             None
+@@ -513,6 +519,11 @@
+         async with self.model_update_lock.reader_lock:
+             await self._validate_and_resolve_lora(obj)
+ 
++            if self._guard_hybrid_turns and isinstance(obj, GenerateReqInput):
++                async for response in self._guarded_generate(obj, request, created_time):
++                    yield response
++                return
++
+             # Tokenize the request and send it to the scheduler
+             if obj.is_single:
+                 tokenized_obj = await self._tokenize_one_request(obj)
+@@ -524,6 +535,104 @@
+                     obj, request, created_time
+                 ):
+                     yield response
++
++    async def _guarded_generate(self, obj, request, created_time):
++        # The reader lock in generate_request covers tokenization, both attempts and
++        # response validation. No checkpoint update may bypass it, even when paused.
++        if not self._hybrid_weights_verified:
++            detail = "Restart hybrid serving from a verified checkpoint; discard the entire turn"
++            if obj.stream:
++                raise ValueError(detail)
++            raise fastapi.HTTPException(status_code=503, detail=detail)
++        policy = self.server_args.weight_version
++        if not policy:
++            raise ValueError("Hybrid generation requires an explicit weight version")
++
++        if obj.stream and not obj.is_single:
++            # Native parallel streaming fans out anonymous sibling requests. DIYRL uses
++            # separate request IDs for concurrent turns so failures can cancel exactly one.
++            raise ValueError("Hybrid streaming requires one trajectory per request")
++
++        tokenized = await self._tokenize_one_request(obj) if obj.is_single else None
++        for attempt in range(2):
++            if obj.is_single:
++                state = self._send_one_request(obj, tokenized, created_time)
++                responses = self._wait_one_response(obj, state, request)
++            else:
++                responses = self._handle_batch_request(obj, request, created_time)
++            async for response in responses:
++                rows = response if isinstance(response, list) else [response]
++                retracted = False
++                problem = None
++                for row in rows:
++                    meta = row["meta_info"]
++                    if meta.get("weight_version") != policy or self.server_args.weight_version != policy:
++                        problem = "model weights changed during generation"
++                        break
++                    aborted = (meta.get("finish_reason") or {}).get("type") == "abort"
++                    count = meta.get("total_retractions")
++                    if aborted:
++                        # A scheduler abort without any scores cannot leak a partial
++                        # rollout. Scored partial turns require proof of zero retractions.
++                        if count == 0 or (count is None and not meta.get("output_token_logprobs") and not row.get("output_ids")):
++                            continue
++                        problem = "aborted turn has retracted or unverified partial output"
++                        break
++                    if type(count) is not int or count < 0:
++                        problem = "scheduler returned no valid retraction count"
++                        break
++                    if count:
++                        retracted = True
++                        problem = "scheduler retracted an in-flight turn"
++                        break
++
++                if problem is None:
++                    if attempt:
++                        response["meta_info"]["diyrl_retried_retractions"] = attempt
++                    yield response
++                    continue
++
++                await responses.aclose()
++                if (
++                    retracted and attempt == 0 and obj.is_single
++                    and not obj.stream and obj.input_ids is not None
++                    and obj.session_params is None and not obj.lora_path
++                    and not obj.background
++                ):
++                    if request is not None and await request.is_disconnected():
++                        raise ValueError("Client disconnected before retrying the retracted turn")
++                    # Nothing from the first attempt has been sent. Use the original
++                    # tokenized prompt and sampling parameters for a whole new draw.
++                    logger.warning("Retrying retracted hybrid turn %s on policy %s", obj.rid, policy)
++                    break
++
++                for rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
++                    self.abort_request(rid)
++                detail = f"{problem}; discard the entire turn and its scores"
++                if obj.stream:
++                    # /generate converts ValueError to a terminal SSE error before [DONE].
++                    raise ValueError(detail)
++                raise fastapi.HTTPException(status_code=503, detail=detail)
++            else:
++                return
++
++    @asynccontextmanager
++    async def _weight_update_context(self, is_paused):
++        if not self._guard_hybrid_turns:
++            async with nullcontext() if is_paused else self.model_update_lock.writer_lock:
++                yield
++            return
++
++        # Never queue a publication behind a reader that a concurrent pause could
++        # suspend. Hold this flag until the writer lock is released.
++        if self._hybrid_publishing or await self.model_update_lock.is_locked():
++            raise fastapi.HTTPException(status_code=409, detail="Drain active hybrid turns before changing policy")
++        self._hybrid_publishing = True
++        try:
++            async with self.model_update_lock.writer_lock:
++                yield
++        finally:
++            self._hybrid_publishing = False
+ 
+     def _detect_input_format(
+         self, texts: Union[str, List[str]], is_cross_encoder: bool
+@@ -1325,6 +1434,8 @@
+ 
+     async def pause_generation(self, obj: PauseGenerationReqInput):
+         async with self.is_pause_cond:
++            if self._guard_hybrid_turns and self._hybrid_publishing:
++                raise fastapi.HTTPException(status_code=409, detail="Hybrid policy publication is in progress")
+             self.is_pause = True
+             if obj.mode != "abort":
+                 await self.send_to_scheduler.send_pyobj(obj)
+@@ -1356,6 +1467,12 @@
+             obj.load_format = self.server_args.load_format
+         logger.info("Start update_weights. Load format=%s", obj.load_format)
+ 
++        if self._guard_hybrid_turns:
++            if not obj.weight_version or not obj.flush_cache or obj.is_async or obj.abort_all_requests:
++                raise fastapi.HTTPException(
++                    status_code=409,
++                    detail="Hybrid disk publication requires a drained server, a new version, synchronous update and cache flush",
++                )
+         if obj.abort_all_requests:
+             self.abort_request(abort_all=True)
+ 
+@@ -1363,17 +1480,24 @@
+         async with self.is_pause_cond:
+             is_paused = self.is_pause
+ 
+-        lock_context = (
+-            self.model_update_lock.writer_lock if not is_paused else nullcontext()
+-        )
+-        async with lock_context:
++        async with self._weight_update_context(is_paused):
++            if self._guard_hybrid_turns and obj.weight_version in self._published_hybrid_versions:
++                raise fastapi.HTTPException(status_code=409, detail="Hybrid policy version already published")
++            if self._guard_hybrid_turns:
++                if not self._hybrid_weights_verified:
++                    raise fastapi.HTTPException(status_code=503, detail="Restart hybrid serving from a verified checkpoint")
++                # A failed/cancelled loader can have modified a subset of model tensors.
++                self._hybrid_weights_verified = False
+             success, message, num_paused_requests = (
+                 await self._wait_for_model_update_from_disk(obj)
+             )
+ 
+-        if success and obj.weight_version is not None:
+-            self._update_weight_version_if_provided(obj.weight_version)
+-            message += f" Weight version updated to {obj.weight_version}."
++            if success and obj.weight_version is not None:
++                self._update_weight_version_if_provided(obj.weight_version)
++                if self._guard_hybrid_turns:
++                    self._published_hybrid_versions.add(obj.weight_version)
++                    self._hybrid_weights_verified = True
++                message += f" Weight version updated to {obj.weight_version}."
+ 
+         return success, message, num_paused_requests
+ 
+@@ -1388,14 +1512,17 @@
+     ) -> Tuple[bool, str]:
+         self.send_to_scheduler.send_pyobj(obj)
+         self.model_update_result = asyncio.Future()
++        # The scheduler still replies if the HTTP waiter is cancelled. Keep its
++        # Future live so late replies cannot crash the tokenizer receive loop.
++        pending = asyncio.shield(self.model_update_result) if self._guard_hybrid_turns else self.model_update_result
+         if self.server_args.dp_size == 1:
+-            result = await self.model_update_result
++            result = await pending
+             if result.success:
+                 self._update_model_path_info(obj.model_path, obj.load_format)
+             return result.success, result.message, result.num_paused_requests
+         else:  # self.server_args.dp_size > 1
+             self.model_update_tmp = []
+-            result = await self.model_update_result
++            result = await pending
+ 
+             all_success = all([r.success for r in result])
+             if all_success is True:
+--- a/python/sglang/srt/managers/tokenizer_communicator_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_communicator_mixin.py
+@@ -497,6 +497,10 @@
+         obj: UpdateWeightsFromDistributedReqInput,
+         request: Optional[fastapi.Request] = None,
+     ) -> Tuple[bool, str]:
++        if self._guard_hybrid_turns:
++            raise fastapi.HTTPException(
++                status_code=409, detail="Hybrid serving requires atomic publication with update_weights_from_disk"
++            )
+         self.auto_create_handle_loop()
+         assert (
+             self.server_args.dp_size == 1 or self.server_args.enable_dp_attention
+@@ -555,6 +559,10 @@
+         obj: UpdateWeightsFromTensorReqInput,
+         request: Optional[fastapi.Request] = None,
+     ) -> Tuple[bool, str]:
++        if self._guard_hybrid_turns:
++            raise fastapi.HTTPException(
++                status_code=409, detail="Hybrid serving requires atomic publication with update_weights_from_disk"
++            )
+         self.auto_create_handle_loop()
+         assert (
+             self.server_args.dp_size == 1 or self.server_args.enable_dp_attention
+@@ -586,6 +594,10 @@
+         request: Optional[fastapi.Request] = None,
+     ) -> Tuple[bool, str]:
+         """Update weights via IPC for checkpoint-engine integration."""
++        if self._guard_hybrid_turns:
++            raise fastapi.HTTPException(
++                status_code=409, detail="Hybrid serving requires atomic publication with update_weights_from_disk"
++            )
+         self.auto_create_handle_loop()
+         try:
+             # For now, we only support single data parallel instance
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -1088,6 +1088,8 @@
+ @auth_level(AuthLevel.ADMIN_OPTIONAL)
+ async def update_weight_version(obj: UpdateWeightVersionReqInput, request: Request):
+     """Update the weight version. This operation requires no active requests."""
++    if os.environ.get("SGLANG_DIYRL_CANONICAL_PREFILL") == "1":
++        raise HTTPException(status_code=409, detail="Hybrid policy labels are published with update_weights_from_disk")
+     if obj.abort_all_requests:
+         _global_state.tokenizer_manager.abort_request(abort_all=True)
+ 

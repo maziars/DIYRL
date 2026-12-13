@@ -1,0 +1,116 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 6f73553..3b7668a 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1116,6 +1116,7 @@ class Envs:
+     SGLANG_MLX_HYBRID_PROMPT_ONLY = EnvBool(False)
+     SGLANG_MLX_HYBRID_PREFILL_STEP = EnvInt(0)
+     SGLANG_MLX_HYBRID_SINGLE_ROW_DECODE = EnvBool(False)
++    SGLANG_MLX_QWEN35_ROW_SDPA = EnvBool(False)
+ 
+     # ===================================================================
+     # Ascend NPU
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+index 689b8fa..213e99f 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/attention_wrapper.py
+@@ -193,12 +193,13 @@ class MLXAttentionWrapper(nn.Module):
+     """
+ 
+     def __init__(
+-        self, inner: nn.Module, layer_idx: int, window_size: int | None = None
++        self, inner: nn.Module, layer_idx: int, window_size: int | None = None, *, row_sdpa: bool = False
+     ):
+         super().__init__()
+         object.__setattr__(self, "_inner", inner)
+         object.__setattr__(self, "_layer_idx", layer_idx)
+         object.__setattr__(self, "_window_size", window_size)
++        object.__setattr__(self, "_row_sdpa", row_sdpa and window_size is None)
+         # Resolved once at patch time (weights are loaded before patching and
+         # the inner module is never swapped afterwards), keeping the decode
+         # hot path free of attribute scans and failing fast on a bad module.
+@@ -309,6 +310,7 @@ class MLXAttentionWrapper(nn.Module):
+         # TODO: replace per-request loop with native batched/ragged
+         # attention once mx.fast.scaled_dot_product_attention supports
+         # variable-length sequences.
++        row_outputs = []
+         all_k = []
+         all_v = []
+ 
+@@ -317,6 +319,14 @@ class MLXAttentionWrapper(nn.Module):
+ 
+             k_all, v_all = layer_caches[i].get_kv(window)
+ 
++            if self._row_sdpa:
++                # Each row reads its own valid KV extent. Projections, RoPE,
++                # recurrent layers, output gating and the sampler stay batched.
++                row_outputs.append(mx.fast.scaled_dot_product_attention(
++                    queries[i : i + 1], k_all, v_all, scale=self._scale, **self._sink_kwargs,
++                ))
++                continue
++
+             pad = pad_sizes[i]
+             if pad > 0:
+                 k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
+@@ -327,17 +337,20 @@ class MLXAttentionWrapper(nn.Module):
+             all_k.append(k_all)
+             all_v.append(v_all)
+ 
+-        keys_b = mx.concatenate(all_k, axis=0)
+-        values_b = mx.concatenate(all_v, axis=0)
++        if self._row_sdpa:
++            output = mx.concatenate(row_outputs, axis=0)
++        else:
++            keys_b = mx.concatenate(all_k, axis=0)
++            values_b = mx.concatenate(all_v, axis=0)
+ 
+-        output = mx.fast.scaled_dot_product_attention(
+-            queries,
+-            keys_b,
+-            values_b,
+-            scale=self._scale,
+-            mask=attn_mask,
+-            **self._sink_kwargs,
+-        )
++            output = mx.fast.scaled_dot_product_attention(
++                queries,
++                keys_b,
++                values_b,
++                scale=self._scale,
++                mask=attn_mask,
++                **self._sink_kwargs,
++            )
+ 
+         output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
+         if gate is not None:
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/model_patching.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/model_patching.py
+index 585c700..368f774 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/model_patching.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/model_patching.py
+@@ -5,6 +5,7 @@ from typing import Any
+ 
+ import mlx.nn as nn
+ 
++from sglang.srt.environ import envs
+ from sglang.srt.hardware_backend.mlx.kv_cache.attention_contract import (
+     get_container_window_size,
+     get_layer_window_sizes,
+@@ -61,6 +62,7 @@ def patch_model_attention(model: Any) -> int:
+             "window and long-context output may be incorrect.",
+             type(model).__name__,
+         )
++    row_sdpa = envs.SGLANG_MLX_QWEN35_ROW_SDPA.get() and getattr(model, "model_type", "") == "qwen3_5"
+     patched = 0
+     for idx, (layer, attn_attr) in enumerate(zip(layer_list, attn_attrs)):
+         if attn_attr is None:
+@@ -71,7 +73,9 @@ def patch_model_attention(model: Any) -> int:
+         setattr(
+             layer,
+             attn_attr,
+-            MLXAttentionWrapper(attn, idx, window_size=window_sizes.get(idx)),
++            MLXAttentionWrapper(
++                attn, idx, window_size=window_sizes.get(idx), row_sdpa=row_sdpa,
++            ),
+         )
+         patched += 1
+     return patched

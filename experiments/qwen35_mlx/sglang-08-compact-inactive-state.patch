@@ -1,0 +1,19 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index f7c314d..5a3e9f6 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -1574,6 +1574,14 @@ class MlxModelRunner:
+                 for value in batched_cache.cache
+             ]
+         mixed = layer.linear_attn(normed, mask=None, cache=batched_cache)
++        if padding:
++            # ArraysCache.extract returns views. Gather the real rows first so
++            # a lone surviving request cannot pin an entire padded state tensor.
++            real_rows = mx.arange(len(layer_caches), dtype=mx.int32)
++            batched_cache.cache = [
++                mx.take(value, real_rows, axis=0) if value is not None else None
++                for value in batched_cache.cache
++            ]
+ 
+         extract = getattr(batched_cache, "extract", None)
+         if not callable(extract):

@@ -1,0 +1,136 @@
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 19ed0d9..a585f7e 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1114,6 +1114,7 @@ class Envs:
+     # MLX buffer-cache cap in GB.
+     SGLANG_MLX_CACHE_LIMIT_GB = EnvFloat(None)
+     SGLANG_MLX_HYBRID_PROMPT_ONLY = EnvBool(False)
++    SGLANG_MLX_HYBRID_PREFILL_STEP = EnvInt(0)
+ 
+     # ===================================================================
+     # Ascend NPU
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+index 58dba60..4e18390 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+@@ -216,6 +216,8 @@ class MlxAuxiliaryStatePool:
+         if snapshot is None:
+             return False
+         selected_layers = set(layer_indices) if layer_indices is not None else None
++        if selected_layers is not None and not selected_layers.issubset(snapshot):
++            return False
+         for layer_idx, cache_snapshot in snapshot.items():
+             if selected_layers is not None and layer_idx not in selected_layers:
+                 continue
+diff --git a/python/sglang/srt/hardware_backend/mlx/model_runner.py b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+index 90d7469..e505723 100644
+--- a/python/sglang/srt/hardware_backend/mlx/model_runner.py
++++ b/python/sglang/srt/hardware_backend/mlx/model_runner.py
+@@ -77,7 +77,9 @@ from sglang.srt.hardware_backend.mlx.sampling import (
+ )
+ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+ from sglang.srt.runtime_context import (
++    get_schedule,
+     mamba_cache_chunk_size,
++    mamba_checkpoint_grid,
+ )
+ 
+ logger = logging.getLogger(__name__)
+@@ -158,6 +160,7 @@ class MlxModelRunner:
+     # without running __init__/_load_model, which set the real values.
+     # ``_trunk`` is the headless trunk, resolved in _load_model.
+     _trunk = None
++    _canonical_step = 0
+     _enable_sampling = False
+     _sanitize_nan = False
+     _deterministic_seeding = False
+@@ -233,6 +236,20 @@ class MlxModelRunner:
+             # Per-layer sliding windows (container convention, e.g. gpt-oss).
+             layer_window_sizes=get_layer_window_sizes(self.model),
+         )
++        self._canonical_step = 0
++        if self._cache_layout.has_auxiliary_state:
++            self._canonical_step = envs.SGLANG_MLX_HYBRID_PREFILL_STEP.get()
++            if self._canonical_step and (
++                self._canonical_step < 1
++                or self._canonical_step % mamba_checkpoint_grid(get_schedule().page_size)
++                or not envs.SGLANG_MLX_HYBRID_PROMPT_ONLY.get()
++                or (get_schedule().chunked_prefill_size or 0) > 0
++            ):
++                raise ValueError(
++                    "Canonical hybrid prefill requires a positive step on the "
++                    "combined page/checkpoint grid, prompt-only publication and "
++                    "--chunked-prefill-size -1."
++                )
+         if self._cache_layout.num_attention_layers == 0:
+             raise RuntimeError("MLX model has no supported attention layers")
+         if self._cache_layout.has_auxiliary_state and not hasattr(
+@@ -920,6 +937,12 @@ class MlxModelRunner:
+                 else GREEDY_PARAMS
+             )
+ 
++        if self._canonical_step:
++            return self._canonical_prefill(
++                req_id, new_token_ids, full_token_ids, prefix_slot_ids, new_slot_ids,
++                req_pool_idx, req, needs_logits, logit_edit_row, logprob_spec,
++            )
++
+         if self.disable_radix_cache:
+             cache = self._acquire_cache()
+             input_ids = mx.array([new_token_ids], dtype=mx.int32)
+@@ -1054,6 +1077,54 @@ class MlxModelRunner:
+             lazy_logprobs=lazy_logprobs,
+         )
+ 
++    def _canonical_prefill(
++        self, req_id, new_tokens, full_tokens, prefix_slots, new_slots,
++        req_pool_idx, req, needs_logits, edit_row, logprob_spec,
++    ):
++        """Use exactly the same forward shapes after every reusable boundary."""
++        step = self._canonical_step
++        prefix_len = len(prefix_slots)
++        if not new_tokens or prefix_len % step or not needs_logits:
++            raise RuntimeError("Incompatible hybrid prefix or scheduler prefill cut")
++        cache = self._acquire_cache()
++        if prefix_len:
++            if not self._restore_auxiliary_state(req_pool_idx, cache):
++                raise RuntimeError("Matched hybrid prefix has no recurrent snapshot")
++            slots = mx.array(prefix_slots, dtype=mx.int32)
++            for layer in self._cache_layout.full_attention_layer_indices:
++                pool_layer = self._cache_layout.full_kv_pool_index(layer)
++                keys, values = self._attention_kv_pool.get_kv(pool_layer, slots)
++                cache[layer].update_and_fetch(
++                    keys.transpose(1, 0, 2)[None], values.transpose(1, 0, 2)[None]
++                )
++
++        # A cache hit removes whole canonical forwards. The final short tail
++        # always uses the same shape, even when a prior request decoded past it.
++        prompt_end = prefix_len + len(new_tokens)
++        if req is not None:
++            prompt_end = min(prompt_end, len(req.origin_input_ids))
++        last_boundary = prompt_end // step * step
++        for start in range(0, len(new_tokens), step):
++            ids = new_tokens[start : start + step]
++            end = start + len(ids)
++            final = end == len(new_tokens)
++            token, logprobs = self._forward_lazy_token(
++                mx.array([ids], dtype=mx.int32), cache, final, req_id,
++                edit_row if final else None, logprob_spec if final else None,
++            )
++            if not final:
++                mx.eval(*self.cache_state_arrays([cache]))
++            if not self.disable_radix_cache and prefix_len + end == last_boundary:
++                self._store_tracked_auxiliary_state(req, cache, last_boundary)
++
++        if not self.disable_radix_cache:
++            self._sync_new_kv_to_pool(cache, prefix_len, new_slots)
++        return MlxPendingPrefill(
++            lazy_token=token, cache=cache, req_id=req_id,
++            full_token_ids=list(full_tokens), req_pool_idx=req_pool_idx,
++            synced_offset=prefix_len + len(new_slots), lazy_logprobs=logprobs,
++        )
++
+     def prefill_finalize(self, pending: MlxPendingPrefill) -> int:
+         """Materialise a pending prefill and commit per-request state.
+ 

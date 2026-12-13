@@ -1,0 +1,132 @@
+diff --git a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+index 0f4d27d..5eefce5 100644
+--- a/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
++++ b/python/sglang/srt/hardware_backend/mlx/kv_cache/auxiliary_state.py
+@@ -15,12 +15,22 @@ from typing import Any, Iterable, Iterator, Optional
+ import mlx.core as mx
+ import torch
+ 
+-from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertResult
++from sglang.srt.mem_cache.base_prefix_cache import (
++    EvictParams,
++    InsertResult,
++    MatchPrefixParams,
++    MatchResult,
++)
+ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+ from sglang.srt.mem_cache.unified_cache.components.base import TreeComponent
+ from sglang.srt.mem_cache.unified_cache.components.mamba import (
+     MambaComponent,
+ )
++from sglang.srt.runtime_context import (
++    get_exec,
++    mamba_cache_chunk_size,
++    mamba_checkpoint_grid,
++)
+ 
+ _CACHE_ATTRS = ("offset", "lengths", "left_padding")
+ _MISSING = object()
+@@ -219,6 +229,9 @@ class MlxAuxiliaryStateReqToTokenPool(ReqToTokenPool):
+     """Req-to-token pool with MLX auxiliary-state slot bookkeeping. It never
+     frees auxiliary slots: ``MlxAuxiliaryStateComponent`` owns their release."""
+ 
++    holds_state_slots = True
++    mamba_initial_tracking_slots = 0
++
+     def __init__(
+         self,
+         *,
+@@ -249,18 +262,23 @@ class MlxAuxiliaryStateReqToTokenPool(ReqToTokenPool):
+         )
+ 
+     def alloc(self, reqs):
++        needed = sum(not req.kv.holds_mamba for req in reqs)
++        reserved = self.auxiliary_state_pool.alloc(needed) if needed else None
++        if needed and reserved is None:
++            return None
++
+         select_index = super().alloc(reqs)
+         if select_index is None:
++            self.auxiliary_state_pool.free(reserved)
+             return None
+ 
++        reserved_slots = iter(reserved) if reserved is not None else iter(())
+         auxiliary_state_indices = []
+         for req in reqs:
+             if req.kv.holds_mamba:
+                 mid = req.kv.mamba_pool_idx
+             else:
+-                allocated = self.auxiliary_state_pool.alloc(1)
+-                assert allocated is not None, "Not enough MLX auxiliary state slots"
+-                mid = allocated[0]
++                mid = next(reserved_slots)
+                 req.kv.mamba_pool_idx = mid
+             auxiliary_state_indices.append(mid.to(dtype=torch.int32))
+         self.req_index_to_auxiliary_state_index_mapping[select_index] = torch.stack(
+@@ -318,9 +336,33 @@ class MlxAuxiliaryStateComponent(MambaComponent):
+                 f"got {type(pool)}"
+             )
+         TreeComponent.__init__(self, cache, params)
++        # The native pool uses the shared match and eviction code without
++        # entering the CUDA pool constructor.
++        self.mamba_cache_chunk_size = mamba_cache_chunk_size()
++        self.mamba_checkpoint_grid = mamba_checkpoint_grid(params.page_size)
++        self.mamba_max_states_per_path = get_exec().mamba.mamba_max_states_per_path
+         self.enable_mamba_extra_buffer = False
+         self._mamba_pool_host = None
+ 
++    def finalize_match_result_in_cache(
++        self, params: MatchPrefixParams, result: MatchResult
++    ) -> MatchResult:
++        result = super().finalize_match_result_in_cache(params, result)
++        req = params.req
++        if (
++            params.cow_mamba
++            and req is not None
++            and req.kv.holds_mamba
++            and req.kv.mamba_cow_src_index is not None
++        ):
++            # The native runner reads its request snapshot directly,
++            # so perform the copy here before launching prefill.
++            self.cache.req_to_token_pool.auxiliary_state_pool.copy_from(
++                req.kv.mamba_cow_src_index, req.kv.mamba_pool_idx.unsqueeze(0)
++            )
++            req.kv.mamba_cow_src_index = None
++        return result
++
+     @staticmethod
+     def _tracked_value(req) -> tuple[object | None, bool]:
+         track_buffer = req.kv.mamba_ping_pong_track_buffer
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index a50c085..bbf9a61 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1679,7 +1679,7 @@ class Scheduler(
+         needs_cpu_seq_lens = decide_needs_cpu_seq_lens(attn_backends)
+         needs_confidence_relay = decide_needs_confidence_relay()
+         self.future_map = self.spec_algorithm.create_future_map(
+-            self.device,
++            self.req_to_token_pool.device,
+             self.req_to_token_pool,
+             needs_cpu_seq_lens=needs_cpu_seq_lens,
+             needs_confidence_relay=needs_confidence_relay,
+diff --git a/python/sglang/srt/mem_cache/allocation.py b/python/sglang/srt/mem_cache/allocation.py
+index c2df820..579809f 100644
+--- a/python/sglang/srt/mem_cache/allocation.py
++++ b/python/sglang/srt/mem_cache/allocation.py
+@@ -301,10 +301,13 @@ def ensure_mamba_capacity(
+     tree_cache: BasePrefixCache | None,
+ ) -> bool:
+     """Reclaim the Mamba slots needed before binding any request rows."""
+-    if not isinstance(req_to_token_pool, HybridReqToTokenPool):
++    if not (
++        isinstance(req_to_token_pool, HybridReqToTokenPool)
++        or getattr(req_to_token_pool, "holds_state_slots", False)
++    ):
+         return True
+ 
+-    # Count the slots HybridReqToTokenPool.alloc will allocate for each request.
++    # Count the state slots the request pool will allocate for each request.
+     needed = 0
+     for req in reqs:
+         if not req.kv.holds_mamba:
