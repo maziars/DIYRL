@@ -1,6 +1,6 @@
-# DIYRL
+# <img src="docs/diyrl-logo.svg" width="56" height="56" align="middle" alt=""> DIYRL
 
-Train a language model to use tools in ALFWorld on one or two NVIDIA DGX Sparks, optionally with an Apple Silicon Mac. Every starter recipe makes every learner Spark available for generation between training steps. Adding a Mac generator lets it work alongside the Sparks and collect the next batch while they train. The default model is BF16 Qwen3-4B-Instruct-2507.
+Train a language model to use tools in ALFWorld on one or two NVIDIA DGX Sparks, optionally with an Apple Silicon Mac. Every starter recipe makes every learner Spark available for generation between training steps. Adding a Mac generator lets it work alongside the Sparks and collect the next batch while they train. The default model is BF16 Qwen3-4B-Instruct-2507. [See its training curve](#what-has-been-measured)
 
 ## Choose your hardware
 
@@ -58,9 +58,18 @@ Dressage supplies the agent loop, reward, and token-in/token-out bookkeeping. SG
 
 ## What has been measured
 
-The following measurements used previously built trainer images. The main Qwen3-4B recipe continued a Dressage checkpoint at update 60 on two Spark learners. Mean logged ALFWorld trajectory reward was **0.484** over updates 61–100 with Studio generation and **0.562** over updates 101–134 with joint generation. The second segment resumed the policy at checkpoint 100 and trained on subsequent prompts. Both used 16 prompts × 8 samples. [Reward for all 74 completed updates and metric definition](docs/training-history.json)
+Qwen3-4B-Instruct-2507 trained on ALFWorld for **134 optimizer updates** on two DGX Sparks using earlier trainer images. The Dressage fork trained the baseline through update 60. DIYRL resumed its optimizer checkpoint and trained the next 74 updates. Each update sampled eight trajectories for each of 16 prompts. A trajectory earns a reward of 1 when the agent completes the task.
 
-![Logged ALFWorld reward for each Qwen3-4B training update from 61 to 134, with the change in generation placement after checkpoint 100.](docs/training-history.svg)
+![ALFWorld training success at every optimizer update from 1 to 134 and its trailing 10-update mean. DIYRL resumed the Dressage baseline at checkpoint 60. Both Sparks joined the Mac for generation after checkpoint 100.](docs/training-history.svg)
+
+| Completed updates | Training code | Generation | Mean training success |
+|---|---|---|---:|
+| 1–40 | Dressage fork | Mac Studio, 32 trajectory slots | 25.2% |
+| 41–60 | Dressage fork | Mac Studio, 16 trajectory slots | 39.5% |
+| 61–100 | DIYRL | Mac Studio, 16 trajectory slots | 48.4% |
+| 101–134 | DIYRL | Mac Studio and both Sparks | 56.2% |
+
+These percentages describe one continuing policy on successive training batches. The original W&B dashboards require project access. Every plotted value and its reward definition are public here. [View the per-update rewards (JSON)](docs/training-history.json)
 
 All four Qwen3 starter placements completed two optimizer updates and saved checkpoint 2. In the two-Spark smoke, each Spark generated eight replies per update and both trained. With one Spark and a Studio, each generated eight replies for the first update. The Studio finished the second batch during lookahead. After publishing the policy, the learner waited under 0.01 seconds to retrieve that batch. [Per-starter hardware results](docs/qualification.md#release-candidate-hardware)
 
@@ -68,7 +77,7 @@ Two Sparks trained Qwen3.5-4B for two synchronous updates using their own genera
 
 A historical one-Spark fixed-batch comparison matched all 320 policy tensors across DIYRL and the Dressage fork at both checked exports. The six-game held-out smoke scored 0/6 for the historical base and two short-trained policies. [One-Spark checks](docs/qualification.md#other-hardware-checks) · [Run the six-game evaluation](docs/heldout.md)
 
-For installation trouble, start with the image’s GPU check and the output tracker. The hardware guide explains CUDA memory release, policy verification, and the older run commands. [Runtime verification](release/runtime/README.md) · [Training reference](docs/training-reference.md) · [W&B metrics](docs/training-reference.md#choose-a-model-and-rollout-mode)
+For installation trouble, start with the image’s GPU check and the output tracker. The hardware guide explains CUDA memory release, policy verification, and the older run commands. [Runtime verification](release/runtime/README.md) · [Training reference](docs/training-reference.md) · [Guide to logging your own W&B metrics](docs/training-reference.md#wb-metrics)
 
 ## License
 

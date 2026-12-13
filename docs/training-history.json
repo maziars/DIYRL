@@ -1,9 +1,11 @@
 {
   "model": "Qwen/Qwen3-4B-Instruct-2507",
+  "initial_model_revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
   "task": "ALFWorld TextWorld",
   "metric": "rollout/raw_reward_trajectory_mean",
   "unit": "mean logged binary ALFWorld reward per included parent trajectory",
-  "definition": "ALFWorld assigns 1 for task success and 0 otherwise. Dressage excludes removed segments, segments with zero response length, and segments whose loss mask is entirely zero. For each parent_traj_id with an eligible segment, it takes the raw reward from the highest eligible segment_index. Each included parent contributes once to that rollout step's mean before GRPO advantage processing. The segment means below give equal weight to each completed update.",
+  "definition": "ALFWorld assigns 1 for task success and 0 otherwise. Dressage excludes removed segments, segments with zero response length, and segments whose loss mask is entirely zero. For each parent_traj_id with an eligible segment, it takes the raw reward from the highest eligible segment_index. Each included parent contributes once to that rollout step's mean before GRPO advantage processing. Each run segment mean gives equal weight to its completed optimizer updates.",
+  "lineage": "Each row pairs the rank-0 logged rollout reward with a completed optimizer update in the same run. The Dressage fork resumed from checkpoint 40. Its original run also trained updates 41–44, which were superseded by that resume. DIYRL resumed from checkpoint 60 and again from checkpoint 100. A lookahead rollout counts only when its job completes the corresponding update.",
   "training": {
     "learner": "Megatron on two NVIDIA DGX Sparks",
     "precision": "BF16",
@@ -11,6 +13,7 @@
     "prompts_per_update": 16,
     "samples_per_prompt": 8,
     "configured_trajectories_per_update": 128,
+    "max_actions_per_episode": 30,
     "response_token_limit_per_turn": 4096,
     "configured_context_tokens": 262144,
     "sampling_temperature": 1,
@@ -23,6 +26,246 @@
     "mean_training_trajectory_reward"
   ],
   "rewards": [
+    [
+      1,
+      0.1640625
+    ],
+    [
+      2,
+      0.2890625
+    ],
+    [
+      3,
+      0.171875
+    ],
+    [
+      4,
+      0.0078125
+    ],
+    [
+      5,
+      0.2109375
+    ],
+    [
+      6,
+      0.2578125
+    ],
+    [
+      7,
+      0.359375
+    ],
+    [
+      8,
+      0.3359375
+    ],
+    [
+      9,
+      0.453125
+    ],
+    [
+      10,
+      0.1875
+    ],
+    [
+      11,
+      0.078125
+    ],
+    [
+      12,
+      0.109375
+    ],
+    [
+      13,
+      0.3125
+    ],
+    [
+      14,
+      0.421875
+    ],
+    [
+      15,
+      0.28125
+    ],
+    [
+      16,
+      0.1953125
+    ],
+    [
+      17,
+      0.421875
+    ],
+    [
+      18,
+      0.1171875
+    ],
+    [
+      19,
+      0.2109375
+    ],
+    [
+      20,
+      0.2890625
+    ],
+    [
+      21,
+      0.25
+    ],
+    [
+      22,
+      0.2890625
+    ],
+    [
+      23,
+      0.296875
+    ],
+    [
+      24,
+      0.21875
+    ],
+    [
+      25,
+      0.375
+    ],
+    [
+      26,
+      0.1875
+    ],
+    [
+      27,
+      0.2265625
+    ],
+    [
+      28,
+      0.265625
+    ],
+    [
+      29,
+      0.4296875
+    ],
+    [
+      30,
+      0.1796875
+    ],
+    [
+      31,
+      0.265625
+    ],
+    [
+      32,
+      0.25
+    ],
+    [
+      33,
+      0.328125
+    ],
+    [
+      34,
+      0.296875
+    ],
+    [
+      35,
+      0.0078125
+    ],
+    [
+      36,
+      0.2421875
+    ],
+    [
+      37,
+      0.1875
+    ],
+    [
+      38,
+      0.265625
+    ],
+    [
+      39,
+      0.2734375
+    ],
+    [
+      40,
+      0.3671875
+    ],
+    [
+      41,
+      0.4609375
+    ],
+    [
+      42,
+      0.515625
+    ],
+    [
+      43,
+      0.34375
+    ],
+    [
+      44,
+      0.296875
+    ],
+    [
+      45,
+      0.40625
+    ],
+    [
+      46,
+      0.3828125
+    ],
+    [
+      47,
+      0.375
+    ],
+    [
+      48,
+      0.2578125
+    ],
+    [
+      49,
+      0.453125
+    ],
+    [
+      50,
+      0.2421875
+    ],
+    [
+      51,
+      0.5390625
+    ],
+    [
+      52,
+      0.390625
+    ],
+    [
+      53,
+      0.3203125
+    ],
+    [
+      54,
+      0.3515625
+    ],
+    [
+      55,
+      0.453125
+    ],
+    [
+      56,
+      0.484375
+    ],
+    [
+      57,
+      0.40625
+    ],
+    [
+      58,
+      0.2890625
+    ],
+    [
+      59,
+      0.484375
+    ],
+    [
+      60,
+      0.4453125
+    ],
     [
       61,
       0.4296875
@@ -322,14 +565,37 @@
   ],
   "segments": [
     {
+      "runner": "Dressage fork",
+      "resumed_optimizer_iteration": null,
+      "first_completed_update": 1,
+      "last_completed_update": 40,
+      "completed_updates": 40,
+      "generation": "Mac Studio",
+      "mac_generation_slots": 32,
+      "training_reward_mean": 0.251953125
+    },
+    {
+      "runner": "Dressage fork",
+      "resumed_optimizer_iteration": 40,
+      "first_completed_update": 41,
+      "last_completed_update": 60,
+      "completed_updates": 20,
+      "generation": "Mac Studio",
+      "mac_generation_slots": 16,
+      "training_reward_mean": 0.394921875
+    },
+    {
+      "runner": "DIYRL",
       "resumed_optimizer_iteration": 60,
       "first_completed_update": 61,
       "last_completed_update": 100,
       "completed_updates": 40,
       "generation": "Mac Studio",
+      "mac_generation_slots": 16,
       "training_reward_mean": 0.4841796875
     },
     {
+      "runner": "DIYRL",
       "resumed_optimizer_iteration": 100,
       "first_completed_update": 101,
       "last_completed_update": 134,

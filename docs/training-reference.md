@@ -116,6 +116,10 @@ In these runs native checkpoints include optimizer state and the fixed-group pro
 
 With a KL loss, each Spark rank also needs scratch disk space for one copy of its frozen reference weights (7.83 GiB per rank in the Qwen3.5-4B two-Spark run). The trainer captures the weights on first load, verifies their SHA-256 values after each restore, and releases the scratch file when the actor exits. The per-tensor digests remain in `phase-swap/rank-<rank>/frozen-reference.json` under the run output directory.
 
+### W&B metrics
+
+Pass `--wandb-project YOUR_PROJECT` to the ALFWorld recipe to log to your own W&B project. The reward chart uses `rollout/raw_reward_trajectory_mean` for the batch consumed at each completed `train/step`. [Public training history](training-history.json) · [Mac GPU and unified memory metrics](#log-mac-gpu-and-unified-memory)
+
 `generation-training.jsonl` records CUDA engine identity, KV release and rebuild, optimizer spill and reload timings, and learner logprob gaps. With W&B enabled, `generation/phase/*` charts the phase durations, weight transfer, and per-Spark memory and optimizer measurements against the phase's rollout ID. `rollout_wait` is the trainer's wait for a batch. Policy publication uses the ID of the batch that will consume those weights.
 
 `hybrid/episodes/*` and `hybrid/worker/*` show episode counts, token counts, and prefix cache hit rates. `hybrid/prompt_groups/mixed` counts prompt groups that used both backends, and `hybrid/environment/*` shows environment lease and operation timings. `hybrid/logprob_gap/*` shows token-weighted mean, p95, and maximum absolute gaps by episode backend, token backend, and policy lag. The `hybrid/rollouts` W&B table has a version for each learner update with one row per observed episode. Its gap statistics and Mac, DGX, and lag token counts use loss-bearing tokens. An episode with zero scored tokens has blank gap statistics. Keep the environment cap and prompt batch settings equal for matched comparisons.
