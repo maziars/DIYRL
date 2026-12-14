@@ -13,6 +13,13 @@ Train a language model to use tools in ALFWorld on one or two NVIDIA DGX Sparks,
 
 Copy the inventory for your hardware and set the addresses. The same launch command uses the listed Spark count and adds the configured Mac generator. If the Mac has already finished the next batch when training ends, the Sparks can go straight to the next update. Environments run on the rollout host by default. You can explicitly move environments to a Mac, dedicate the Sparks to training, or change the schedule for a comparison. The generation and environment endpoints may be on separate Macs, with independent capacity limits. [Worker setup and placement overrides](recipes/README.md) · [Hardware checks](docs/qualification.md)
 
+### Connect the machines
+
+A single Spark can run the full recipe on its own. To match the network setup we used for multi-machine runs, wire the machines as follows.
+
+- **Spark to Spark.** Run one supported QSFP direct-attach cable between the ConnectX-7 ports on the two Sparks. Select the connected interface on each Spark for distributed training. [NVIDIA’s cable and port guide](https://docs.nvidia.com/dgx/dgx-spark/spark-clustering.html) · [Two-Spark trainer setup](docs/training-reference.md#start-a-two-spark-ray-cluster)
+- **Sparks to Mac Studio.** Plug each Spark’s Ethernet port and the Studio’s Ethernet port into the **same 10 GbE switch**. Check that each wired link negotiates **10 Gb/s** before comparing timings. This network carries rollout traffic and updated model weights to the Mac. Use the Studio’s wired LAN address in the `generation_worker` URL and in `environment_worker` if the Studio hosts the environments. [Mac worker configuration](recipes/README.md#configure-the-workers-your-layout-uses)
+
 ## First run
 
 Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. The source build took **43 min 24 s** on our Spark with an empty BuildKit cache. The locally loaded trainer image was **26.6 GiB**. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
