@@ -11,6 +11,16 @@ import sys
 PRODUCTION_PREFILL_BLOCK = 512
 DECODE_WIDTH = 16
 
+# Profile both pools after the trainer has evicted its optimizer on GB10.
+SPARK_MEMORY_FRACTION = 0.7
+SPARK_MAMBA_KV_RATIO = 0.9
+
+
+def token_budget(value: str) -> int | None:
+    """None leaves both hybrid pools to the native CUDA memory profiler."""
+    return None if value == "auto" else int(value)
+
+
 
 def verify_serving_profile(backend: str, worker_id: str, receipt: dict) -> None:
     """Require the cache and kernel settings verified for Qwen3.5-4B training rollouts."""
@@ -84,14 +94,19 @@ def main():
     parser.add_argument("--prefill-block", type=int, required=True)
     parser.add_argument("--slots", type=int, default=16)
     parser.add_argument("--context-length", type=int, default=34816)
-    parser.add_argument("--max-total-tokens", type=int, default=100000)
+    parser.add_argument("--max-total-tokens", type=token_budget, default=100000,
+                        help="Aggregate token limit, or auto for native CUDA hybrid cache sizing")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=30000)
     args = parser.parse_args()
     model = args.model_path.resolve()
     check_model(model)
     flags, env = cache_options(args.backend, args.prefill_block, args.slots, cuda_kernels=args.cuda_kernels)
-    if args.max_total_tokens < args.context_length or args.context_length <= args.prefill_block:
+    if args.max_total_tokens is None and args.backend != "cuda":
+        parser.error("Automatic hybrid cache sizing requires CUDA")
+    if args.context_length <= args.prefill_block or (
+        args.max_total_tokens is not None and args.max_total_tokens < args.context_length
+    ):
         parser.error("Token pool must cover the context, which must exceed one prefill block")
     os.environ.update(env)
     if args.backend == "mlx":
@@ -114,11 +129,17 @@ def main():
             parser.error("Install the guarded DIYRL SGLang 0.5.9 GB10 image with retraction guard v2")
         if args.cuda_kernels == "standard" and getattr(MambaRadixCache, "DIYRL_FIXED_GRAPH_VERSION", None) != 1:
             parser.error("Standard CUDA kernels require the fixed-graph patch in the guarded DIYRL image")
-        flags.extend(["--max-mamba-cache-size", "64"])
+        if args.max_total_tokens is None:
+            flags.extend(["--mem-fraction-static", str(SPARK_MEMORY_FRACTION),
+                          "--mamba-full-memory-ratio", str(SPARK_MAMBA_KV_RATIO)])
+        else:
+            flags.extend(["--max-mamba-cache-size", "64"])
+    if args.max_total_tokens is not None:
+        flags.extend(["--max-total-tokens", str(args.max_total_tokens)])
     argv = [sys.executable, "-m", "sglang.launch_server", "--model-path", str(model),
             "--weight-version", args.weight_version, "--host", args.host, "--port", str(args.port),
             "--dtype", "bfloat16", "--context-length", str(args.context_length),
-            "--max-total-tokens", str(args.max_total_tokens), "--max-running-requests", str(args.slots),
+            "--max-running-requests", str(args.slots),
             "--skip-server-warmup", *flags]
     os.execv(sys.executable, argv)
 

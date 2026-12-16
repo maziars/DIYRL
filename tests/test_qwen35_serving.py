@@ -68,6 +68,43 @@ class ServingProfileTests(unittest.TestCase):
             main()
             launch.assert_called_once()
 
+    def test_auto_profiles_both_cuda_pools_without_changing_kernel_guards(self):
+        modules = {
+            "sglang.srt.managers.tokenizer_manager": SimpleNamespace(
+                TokenizerManager=SimpleNamespace(DIYRL_RETRACTION_GUARD_VERSION=2)),
+            "sglang.srt.mem_cache.mamba_radix_cache": SimpleNamespace(
+                MambaRadixCache=SimpleNamespace(DIYRL_PREFILL_GRID_VERSION=1, DIYRL_FIXED_GRAPH_VERSION=1)),
+        }
+
+        def command(budget):
+            args = ["serve", "--backend", "cuda", "--cuda-kernels", "standard", "--prefill-block", "512",
+                    "--weight-version", "test", "--model-path", ".", "--max-total-tokens", budget]
+            with (patch.dict(sys.modules, modules), patch.dict(os.environ), patch.object(sys, "argv", args),
+                  patch("diyrl.generation.qwen35_serving.check_model"),
+                  patch("diyrl.generation.qwen35_serving.version", return_value="0.5.9"),
+                  patch.object(os, "execv") as launch):
+                main()
+                return launch.call_args.args[1]
+
+        explicit = command("80000")
+        self.assertEqual(explicit[explicit.index("--max-total-tokens") + 1], "80000")
+        self.assertEqual(explicit[explicit.index("--max-mamba-cache-size") + 1], "64")
+        auto = command("auto")
+        self.assertNotIn("--max-total-tokens", auto)
+        self.assertNotIn("--max-mamba-cache-size", auto)
+        for flag, value in (("--mem-fraction-static", "0.7"), ("--mamba-full-memory-ratio", "0.9"),
+                            ("--cuda-graph-bs", "16"), ("--chunked-prefill-size", "512"),
+                            ("--prefill-max-requests", "1"), ("--max-running-requests", "16")):
+            self.assertEqual(auto[auto.index(flag) + 1], value)
+
+    def test_mlx_does_not_accept_cuda_pool_profiling(self):
+        args = ["serve", "--backend", "mlx", "--prefill-block", "512", "--max-total-tokens", "auto",
+                "--weight-version", "test", "--model-path", "."]
+        with (patch.object(sys, "argv", args), patch("diyrl.generation.qwen35_serving.check_model"),
+              redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit)):
+            main()
+        self.assertIn("requires CUDA", error.getvalue())
+
     def test_incompatible_assets_fail_before_cold_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

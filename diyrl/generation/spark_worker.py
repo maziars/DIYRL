@@ -18,6 +18,7 @@ import psutil
 import uvicorn
 
 from .protocol import Filename, Manifest, Version, manifest_digest, validate_generation
+from .qwen35_serving import SPARK_MAMBA_KV_RATIO, SPARK_MEMORY_FRACTION, token_budget
 from .worker import CheckpointCache
 
 
@@ -159,7 +160,7 @@ class SparkWorker:
                 try:
                     manifest = self.cache.manifest(version)
                     context = min(manifest.context_length, self.context_limit)
-                    if context <= self.block or context > self.max_total_tokens:
+                    if context <= self.block or (self.max_total_tokens is not None and context > self.max_total_tokens):
                         raise HTTPException(422, "Checkpoint context is outside the Spark worker limits")
                     if await asyncio.to_thread(self.cache.missing, manifest):
                         raise HTTPException(409, "The staged checkpoint differs from its manifest")
@@ -174,7 +175,8 @@ class SparkWorker:
                             "--backend", "cuda", "--cuda-kernels", "standard", "--slots", str(self.slots),
                             "--prefill-block", str(self.block), "--model-path", str(directory),
                             "--weight-version", version, "--context-length", str(context),
-                            "--max-total-tokens", str(self.max_total_tokens), "--port", str(port),
+                            "--max-total-tokens", "auto" if self.max_total_tokens is None else str(self.max_total_tokens),
+                            "--port", str(port),
                             stdout=log, stderr=log, start_new_session=True,
                         )
                     while self.process.returncode is None:
@@ -204,6 +206,9 @@ class SparkWorker:
                                 "chunked_prefill_size": self.block, "prefill_max_requests": 1,
                                 "mamba_scheduler_strategy": "no_buffer", "enable_multimodal": False,
                                 "context_length": context, "max_total_tokens": self.max_total_tokens}
+                    if self.max_total_tokens is None:
+                        required.update(mem_fraction_static=SPARK_MEMORY_FRACTION,
+                                        mamba_full_memory_ratio=SPARK_MAMBA_KV_RATIO)
                     actual = {key: settings.get(key) for key in required}
                     if actual != required:
                         raise RuntimeError(f"Native CUDA settings do not match the guarded profile: {actual}")
@@ -216,7 +221,10 @@ class SparkWorker:
                         raise HTTPException(409, "Spark activation was superseded by release")
                     # Pinned TpModelWorker reserves one position for decode, another in
                     # init_req_state and five more for input. Its input bound is exclusive.
-                    limit = min(context, int(inner["memory_usage"]["token_capacity"]))
+                    capacity = int(inner["memory_usage"]["token_capacity"])
+                    if self.max_total_tokens is None and capacity < context:
+                        raise RuntimeError(f"Profiled KV pool holds {capacity} tokens, below context {context}")
+                    limit = min(context, capacity)
                     self.receipt = {"worker_id": self.worker_id, "slots": self.slots, "state": "ready",
                                     "version": version, "native_version": version,
                                     "manifest_sha256": manifest_digest(manifest), "child_pid": self.process.pid,
@@ -360,10 +368,12 @@ def main():
     parser.add_argument("--slots", type=int, choices=[16], default=16)
     parser.add_argument("--prefill-block", type=int, default=512)
     parser.add_argument("--context-limit", type=int, default=36864)
-    parser.add_argument("--max-total-tokens", type=int, default=80000)
+    parser.add_argument("--max-total-tokens", type=token_budget, default=80000,
+                        help="Aggregate token limit, or auto to size KV and recurrent pools after optimizer eviction")
     parser.add_argument("--timeout", type=float, default=1200)
     args = parser.parse_args()
-    if not 0 < args.prefill_block < args.context_limit <= args.max_total_tokens or not 0 < args.timeout < 86400:
+    if (not 0 < args.prefill_block < args.context_limit or not 0 < args.timeout < 86400
+            or (args.max_total_tokens is not None and args.context_limit > args.max_total_tokens)):
         parser.error("Invalid worker cache budget or timeout")
     worker = SparkWorker(args.worker_id, CheckpointCache(args.checkpoint_cache), args.prefill_block,
                          args.slots, args.max_total_tokens, args.timeout, context_limit=args.context_limit)
