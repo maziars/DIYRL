@@ -6,9 +6,10 @@ DIYRL mounts its Git checkout, including pinned Dressage and Slime submodules, i
 
 Use a Git clone on an ARM64 Spark with Docker Engine, Buildx with Bake and NVIDIA Container Toolkit. A Git clone supplies the exact Slime gitlink that the build script checks. Docker needs access to the public NVIDIA container registry, GitHub and package repositories. The source build uses a named `docker-container` builder. We used Docker Engine 29.2.1, Buildx 0.31.1 and BuildKit 0.35.2 on DGX Spark.
 
-With an empty builder, the trainer compilation and local Docker image load took **43 min 24 s**. The loaded image was **26.6 GiB**. Host SSD usage peaked **51.4 GiB** above its starting level in 15-second samples. The Docker daemon already held NVIDIA layers. Allow space for the builder cache, the loaded image, model weights and training checkpoints. The optional Qwen3.5 CUDA sidecar build and package verification took **8 min 20 s** separately. [Source qualification](https://github.com/maziars/DIYRL/releases/tag/v0.1.0)
+For v0.1.0 with an empty builder, the trainer compilation and local Docker image load took **43 min 24 s**. The loaded image was **26.6 GiB**. Host SSD usage peaked **51.4 GiB** above its starting level in 15-second samples. The Docker daemon already held NVIDIA layers. Allow space for the builder cache, the loaded image, model weights and training checkpoints. The optional Qwen3.5 CUDA sidecar build and package verification took **8 min 20 s** separately. [Source qualification](https://github.com/maziars/DIYRL/releases/tag/v0.1.0)
 
 ```bash
+git submodule sync --recursive
 git submodule update --init upstream/dressage upstream/slime
 export BUILDX_BUILDER=diyrl-build
 docker buildx inspect "$BUILDX_BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDX_BUILDER" --driver docker-container

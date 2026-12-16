@@ -22,7 +22,7 @@ A single Spark can run the full recipe on its own. To match the network setup we
 
 ## First run
 
-Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. The source build took **43 min 24 s** on our Spark with an empty BuildKit cache. The locally loaded trainer image was **26.6 GiB**. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
+Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. The v0.1.0 source build took **43 min 24 s** on our Spark with an empty BuildKit cache. The locally loaded trainer image was **26.6 GiB**. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
 
 ```bash
 git clone --branch v0.1.0 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
@@ -63,7 +63,7 @@ The hybrid-attention Qwen3.5-4B uses the same placement choices with a guarded C
 
 Dressage supplies the agent loop, reward, and token-in/token-out bookkeeping. SGLang serves tokens on CUDA and Apple Silicon. Slime and Megatron run the learner. DIYRL routes generation, leases remote environments, verifies policy updates and saves the state needed to resume. [Changing a model, task, or reward](docs/customizing.md)
 
-For long trajectories on two Sparks, see [static context parallelism for Qwen3.5-4B](docs/long-context.md). It covers prepared full-parameter SFT, replayed RL updates and the opt-in ALFWorld learner.
+For long trajectories on two Sparks, see [static context parallelism for Qwen3.5-4B](docs/long-context.md). It covers prepared full-parameter SFT, replayed RL updates and the opt-in ALFWorld learner. This feature requires the current checkout and its [upstream pins](docs/upstream.md). The stable v0.1.0 tag in the quickstart predates it. [Two-Spark measurements](docs/long-context-results.md#performance-and-memory)
 
 ## What has been measured
 
