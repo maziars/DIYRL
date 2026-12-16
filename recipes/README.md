@@ -72,7 +72,7 @@ ray start --address="$SPARK_HEAD_IP:24331" --node-ip-address="$SECOND_SPARK_IP" 
   --dashboard-agent-listen-port=24333 --num-gpus=1
 ```
 
-`--output` must name a fresh directory visible at the same path to the trainers. If your cluster uses `rl-run` and `nas-docker`, start each trainer container under `rl-run -r "$RUN_ID" -p "$PROJECT" -e "$EXPERIMENT" -- nas-docker run --user 1000:1000 -e HOME=/tmp …`, with the same run ID on both ranks. Omit `--output` inside that container to use `$CHECKPOINT_ROOT/diyrl`. Keep policy worker caches on local storage.
+`--output` must name a fresh directory visible at the same path to the trainers. If your cluster uses `rl-run` and `nas-docker`, start each trainer container under `rl-run -r "$RUN_ID" -p "$PROJECT" -e "$EXPERIMENT" --prune-local -- nas-docker run --user 1000:1000 -e HOME=/tmp …`, with the same run ID on both ranks. Omit `--output` inside that container to use `$CHECKPOINT_ROOT/diyrl`. `--prune-local` keeps the newest local checkpoint and removes older iterations after the NAS confirms them. Keep policy worker caches on local storage.
 
 For one Spark, a local SSD is sufficient for training and resume. For two Sparks, a shared directory mounted as `/results` on both ranks gives you a complete checkpoint in one place. The share can live on a Spark or a NAS. Two separate SSDs mounted at the same container path produce two halves of the native checkpoint. To resume that layout, use a complete copy containing the files from both ranks, the tracker, and the prompt cursor. The launcher verifies the shard list on each Spark.
 

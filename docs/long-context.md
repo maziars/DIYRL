@@ -49,7 +49,9 @@ python3 -m diyrl.long_context.train \
 
 A full checkpoint is saved at the selected interval and on the final update. To resume, add `--resume-from /shared/old-run/diyrl/train`, change the output directory, and keep the content and order of previously consumed records identical. The CLI checks a SHA-256 cursor alongside the native checkpoint. It ignores empty lines and normalizes line endings. It then skips exactly the restored number of updates. The Python API accepts one complete update at a time via `diyrl.long_context.trainer.initialize(...)`, `trainer.update(rows, objective, budgets)` and `trainer.save()`. API users own their data cursors and reducer configuration.
 
-On systems using nas-artifacts, create a single ID with `rl-run -p diyrl -e long-context --print-run-id` on the first host. Run both ranks with that ID through `rl-run -p diyrl -e long-context -r "$ID" -- nas-docker run --user 1000:1000 -e HOME=/tmp ...`. Set the output from the **container's** `CHECKPOINT_ROOT` and send logs to its `RUN_RANK_DIR`. Wait for both sync workers to confirm the native checkpoint before resuming from the NAS.
+On systems using nas-artifacts, create a single ID with `rl-run -p diyrl -e long-context --print-run-id` on the first host. Run both ranks with that ID through `rl-run -p diyrl -e long-context -r "$ID" --prune-local -- nas-docker run --user 1000:1000 -e HOME=/tmp ...`. Set the output from the **container's** `CHECKPOINT_ROOT` and send logs to its `RUN_RANK_DIR`. Wait for both sync workers to confirm the native checkpoint before resuming from the NAS.
+
+With `--prune-local`, each Spark retains the newest staged iteration and removes older local iterations once the NAS has a complete copy. Starting a new run ID leaves the previous run’s staging directory in place. Budget space separately for local serving policies and optimizer swap files.
 
 ## Online ALFWorld
 
