@@ -127,3 +127,16 @@ The longest real row had 239,744 tokens and 7,843 targets. Its aligned length wa
 Each update in this table started with initialized Adam, released unused allocator blocks before timing and evicted **once**. Each rank wrote and verified 23.50 GiB. In the short-first case the optimizer was resident for 14,848 local positions and out for 131,072. In the reverse order it stayed out for both microbatches. The first full-window SFT forward and backward together took about 343.5 s for the long microbatch alone. The warm singleton took 305.3 s. The warm SSD round trip took 55.1 s for SFT and 54.6 s for RL. The 239,872-position run and the mixed-order tests had no allocator retries. The host swap-out counters advanced by 48 and 173 pages across the two mixed-order cases and stayed flat during both warm singleton updates.
 
 The mixed and regular full-window probes checked sampled accumulated FP32 gradients before and after transfer, and compared sampled BF16 weight hashes across ranks after Adam. The denser RL run used the production learner and verified the active-token telemetry count. Its objective is synthetic. These checks establish training capacity under the stated conditions. Serving has separate context and memory limits.
+
+## Frozen RL on real masked histories
+
+The same 29,511 and 29,002-token histories used for SFT supplied 6,068 RL targets. The preceding frozen SFT forward provided reference scores for those exact token IDs. We supplied +1 and −1 advantages and a rollout denominator of 262,144. All tests started from the original BF16 checkpoint and used the real chunked projection, Slime policy loss, CP metrics and Adam. This controls for the choice of policy and tests alignment and scaling. The scores are teacher-forced, so this does not measure a rollout engine's probability calibration.
+
+| Comparison with one CP=2 pack | Max score gap, nats | Gradient cosine | Gradient error | Input gradient error | Adam delta error |
+|---|---:|---:|---:|---:|---:|
+| CP=2 repeat 1 | 0 | 0.999896 | 1.443% | 1.792% | 7.61% |
+| CP=2 repeat 2 | 0 | 0.999902 | 1.403% | 1.760% | 7.65% |
+| CP=2, separate microbatches | 0.00000191 | 0.999902 | 1.402% | 1.724% | 7.66% |
+| CP=1, matched Flash SDPA | 0 | 0.999891 | 1.482% | 1.759% | 7.57% |
+
+Loss equaled the independent masked objective of −0.00398635864 in every row. Three CP=2 executions gave gradient norms 0.121096, 0.121023 and 0.121157. The split execution gave 0.121084 and CP=1 gave 0.120964. Halving the per-rollout denominator to 131,072 gave loss −0.00797271729 and norm 0.242046. Compared with twice the original gradient, cosine was 0.999905 and relative error was 1.385%. The unsharded comparison is close to the repeat spread on these histories. The short random-ID stress case above shows why that result is workload-specific.
