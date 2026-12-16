@@ -40,5 +40,6 @@ The mounted runtime check verified all reviewed Slime file hashes and the instal
 ## Live checks of the migrated stack
 
 * One Spark, Qwen3.5-0.8B. The fixed-batch learner restored iteration 2 from the merged training checkpoint, loaded its frozen reference, completed update 3 with loss 0.13390069, checkpointed again and refreshed SGLang via the tensor update endpoint. The fixed inputs bypass live episode sampling.
+* One Spark, Qwen3-4B-Instruct-2507. Two live ALFWorld batches exercised colocated IPC generation, KV release and optimizer restore. The second phase took 38.85 s to evict and 62.55 s to restore the entire optimizer on one Spark. Both reloads verified. The run exported policies 0, 1 and 2, and the shared checkpoint tracker reached 2. Both short batches had zero policy loss.
 * Two Sparks, Qwen3-4B-Instruct-2507, CP=1 and DP=2. Two live ALFWorld updates used colocated Slime IPC engines. On resume the publisher compared all 398 tensors with the previous HF export before admitting requests. Both Sparks generated another batch, released their serving memory, verified the optimizer restore and saved iteration 3. This is a lifecycle check. The short resumed batch had zero policy loss.
 * The separate [Qwen3.5-4B CP=2 check](long-context-results.md#online-alfworld-lifecycle) exercised disk-based SGLang workers and verified deferred optimizer reload.
