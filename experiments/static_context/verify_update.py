@@ -237,6 +237,43 @@ def verify(learner, objective, plan, artifact):
     return {**result, "objective": objective, "oracle": oracle, "targets": expected}
 
 
+def match_flash_backend(learner):
+    """Ablate TE versus PyTorch Flash without changing the CP=1 recipe or splitting heads."""
+    from megatron.core.utils import unwrap_model
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    def flash(
+        query,
+        key,
+        value,
+        attention_mask,
+        attn_mask_type=None,
+        attention_bias=None,
+        packed_seq_params=None,
+        **kwargs,
+    ):
+        assert attention_mask is None and attention_bias is None
+        cu = packed_seq_params.cu_seqlens_q.tolist()
+        rows = []
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            for start, end in zip(cu[:-1], cu[1:], strict=True):
+                q, k, v = (x[start:end].contiguous().transpose(0, 1)[None] for x in (query, key, value))
+                attn = torch.nn.functional.scaled_dot_product_attention(
+                    q, k, v, is_causal=True, enable_gqa=True
+                )
+                rows.append(attn[0].transpose(0, 1).reshape(end - start, -1))
+        return torch.cat(rows)
+
+    assert dist.get_world_size() == 1
+    patched = 0
+    for layer in unwrap_model(learner.models[0]).decoder.layers:
+        attn = layer.self_attention
+        if hasattr(attn, "core_attention"):
+            attn.core_attention.forward = flash
+            patched += 1
+    assert patched == 8
+
+
 def main():
     global denominator
     plan = json.loads(Path(os.environ.get("PLAN", "/plan.json")).read_text())
@@ -258,6 +295,8 @@ def main():
         reducer="__main__.fixed_sum",
     )
     try:
+        if plan.get("match_flash"):
+            match_flash_backend(learner)
         if plan.get("check_boundary"):
             from check_boundary import check
 
