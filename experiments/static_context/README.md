@@ -16,6 +16,9 @@ python3 -u experiments/static_context/verify_update.py > "$RUN_RANK_DIR/console.
 | Repeated BF16 run with both boundary probes | `{"check_boundary":true}` | 2 |
 | Gather with summed adjoint | `{"gdn":"gather"}` | 2 |
 | One Spark with unmodified Slime attention | `{}` | 1 |
+| One Spark with PyTorch Flash SDPA, no head redistribution | `{"match_flash":true,"objectives":["sft"]}` | 1 |
+| Real masked row from `/input.jsonl` | `{"trajectory":29511,"objectives":["sft"]}` | 1 or 2 |
+| Two real masked rows with distinct padded sizes | `{"trajectory":[29511,29002],"objectives":["sft"]}` | 2 |
 | Separate microbatches within the same update | `{"limits":{"resident":384,"policy":"never"}}` | 2 |
 | Only rank one owns targets | `{"one_shard":true}` | 2 |
 | No optimizer transfer | `{"limits":{"policy":"never"}}` | 2 |
@@ -27,9 +30,13 @@ python3 -u experiments/static_context/verify_update.py > "$RUN_RANK_DIR/console.
 
 For CP=1 set `WORLD_SIZE=1` and `RANK=0`. For resume, wait for the merged checkpoint. The probe looks in `$ARTIFACT_ROOT/projects/diyrl/runs/RUN_ID/checkpoints/diyrl/train`. On a different filesystem, use an absolute native checkpoint path for `resume`. The Python probe has its own fixed input sequence. Use the CLI's prefix cursor when consuming prepared JSONL.
 
-Rank zero writes `update-1.pt` for SFT and `update-2.pt` for RL. Both ranks log an independent masked objective calculation in `checks.jsonl`. Compare like update numbers from separate runs.
+Use `"objectives":["rl"]` in both plans to compare the RL step from identical unmodified weights. Comparing the second step across two independently trained first steps mixes in differences caused by the first Adam update.
+
+By default rank zero writes `update-1.pt` for SFT and `update-2.pt` for RL. Both ranks log an independent masked objective calculation in `checks.jsonl`. Compare like update numbers from separate runs.
 
 ```bash
+python3 experiments/static_context/verify_adam.py "$BASE/update-1.pt"
+python3 experiments/static_context/verify_adam.py "$RESUMED/update-2.pt" --previous "$BASE/update-1.pt"
 python3 experiments/static_context/compare_updates.py "$BASE/update-1.pt" "$GATHER/update-1.pt"
 python3 experiments/static_context/compare_updates.py "$BASE/update-2.pt" "$RESUMED/update-2.pt" --case resume
 python3 experiments/static_context/compare_updates.py "$BASE/update-2.pt" "$HALF/update-2.pt" --case half-denominator
