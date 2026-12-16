@@ -54,10 +54,9 @@ class GateLaunchTests(unittest.TestCase):
         kernel = SimpleNamespace(fn=SimpleNamespace(configs=choices))
         with self.assertRaisesRegex(RuntimeError, "gated norm launch"):
             _select(kernel, 8)
-        with self.assertRaisesRegex(ValueError, "abort"):
-            with fixed_gates([_select(kernel, 16)]):
-                self.assertEqual(kernel.fn.configs, [choices[1]])
-                raise ValueError("abort")
+        with self.assertRaisesRegex(ValueError, "abort"), fixed_gates([_select(kernel, 16)]):
+            self.assertEqual(kernel.fn.configs, [choices[1]])
+            raise ValueError("abort")
         self.assertIs(kernel.fn.configs, choices)
 
     def test_unaudited_source_is_rejected(self):
@@ -68,6 +67,8 @@ class GateLaunchTests(unittest.TestCase):
         from diyrl.long_context.gate_norm import bindings
 
         module = SimpleNamespace(fused_norm_gate=SimpleNamespace(__file__=__file__))
-        with patch.dict(sys.modules, {"fla.modules": module}):
-            with self.assertRaisesRegex(RuntimeError, "Unsupported FLA"):
-                bindings()
+        with (
+            patch.dict(sys.modules, {"fla.modules": module}),
+            self.assertRaisesRegex(RuntimeError, "Unsupported FLA"),
+        ):
+            bindings()
