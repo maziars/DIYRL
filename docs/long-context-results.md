@@ -52,9 +52,17 @@ The two real rows contained 6,068 targets. One pack and two microbatches produce
 
 ## Checkpoint and optimizer controls
 
-The short probe took an SFT step and saved a native checkpoint, then ran RL without restarting. Both ranks subsequently restored iteration 1 from the merged checkpoint. Every sampled master and live BF16 weight matched at the start of the next update, as did every score and the 0.0004833313 RL objective. The sampled gradients varied across backward executions. Relative to the uninterrupted control, gradient cosine was 0.999771 after normal restore and 0.994205 after restore with a forced 23.50 GiB spill on each rank. Relative L2 errors were 2.20% and 11.03%. Corresponding master delta errors were 0.69% and 1.97%. This small random-token objective is sensitive to BF16 noise. Independent first-step Adam updates can amplify it enough to change subsequent gradients substantially. Compare RL layouts directly from the same weights.
+The short probe took an SFT step and saved a native checkpoint, then ran RL without restarting. Both ranks subsequently restored iteration 1 from the merged checkpoint. Every sampled master and live BF16 weight matched at the start of the next update, as did every score and the 0.0004833313 RL objective. The sampled gradients varied across backward executions. Each row below compares the same restored checkpoint with the uninterrupted next step. Only the forced case moved 23.50 GiB per rank.
 
-To distinguish an optimizer error from variation in backward, the CPU probe replayed Adam from each run's own observed reduced gradients and matching previous state. Across 12 checks, including clipping, restore and forced eviction, maximum first- and second-moment relative errors were 2.42e−7 and 1.30e−5. Maximum FP32 parameter error was 5.96e−8 absolute. Maximum relative error in the update itself was 0.055%. The spill verifier hashes all transferred bytes. Gradient and parameter comparisons in this section are sampled.
+| Transfer policy after resume | Reduced gradient cosine | Gradient error | Input gradient error | Adam delta error |
+|---|---:|---:|---:|---:|
+| Automatic, resident | 0.999771 | 2.20% | 8.26% | 0.69% |
+| Never evict | 0.991572 | 13.22% | 50.20% | 2.24% |
+| Always evict | 0.994205 | 11.03% | 42.11% | 1.97% |
+
+The largest backward difference occurred with all optimizer state resident. The identical starting samples and scores rule out a detectable pre-forward policy change on this fixture. They do not prove that the backward pass is reproducible. Independent first-step Adam updates on these short random IDs can amplify small differences enough to change subsequent gradients substantially. Compare RL layouts directly from the same weights.
+
+To distinguish an optimizer error from variation in backward, the CPU probe replayed Adam from each run's own observed reduced gradients and matching previous state. Across 17 checks, including real masked histories, clipping, restore and forced eviction, maximum first- and second-moment relative errors were 2.42e−7 and 1.30e−5. Maximum FP32 parameter error was 5.96e−8 absolute. Maximum relative error in the update itself was 0.055%. The spill verifier hashes all transferred bytes. Gradient and parameter comparisons in this section are sampled.
 
 The reference-free RL probe used the real Slime policy loss and a caller-supplied masked sum with an outer logical batch count of two. From identical initial weights, changing the per-rollout denominator from 262,144 to 131,072 changed the objective from 0.0004513265 to 0.0009026530. Relative to twice the original gradient, error was 1.35% and cosine 0.999961. The unmodified repeat varied by 2.32%. Corrected gather and head sharding gave identical scores, with gradient cosine 0.999583.
 
