@@ -42,11 +42,11 @@ python3 experiments/static_context/verify_adam.py "$BASE/update-1.pt"
 python3 experiments/static_context/verify_adam.py "$RESUMED/update-2.pt" --previous "$BASE/update-1.pt"
 python3 experiments/static_context/compare_updates.py "$BASE/update-1.pt" "$GATHER/update-1.pt"
 python3 experiments/static_context/compare_updates.py "$BASE/update-2.pt" "$RESUMED/update-2.pt" --case resume
-python3 experiments/static_context/compare_updates.py "$BASE/update-2.pt" "$HALF/update-2.pt" --case half-denominator
+python3 experiments/static_context/compare_updates.py "$RL/update-1.pt" "$HALF/update-1.pt" --case half-denominator
 python3 experiments/static_context/compare_updates.py "$MASKED/update-1.pt" "$CHANGED/update-1.pt" --case isolation
 ```
 
-The first update starts at identical frozen weights. The next update includes numerical changes introduced by the first. Check the pre-update BF16 model and FP32 masters as well as changes to the parameters. Adam is nonlinear and uses clipping. Halving the external denominator doubles the raw policy gradient, with no corresponding factor required of the parameter delta. The probe samples roughly 1,024 evenly spaced elements per parameter and the first 32 channels of the first GDN input at every position. The boundary probe checks all input channels. Compare numerical errors with same-path repeats. A cosine threshold alone cannot detect a constant scaling error.
+The first update starts at identical frozen weights. The next update includes numerical changes introduced by the first. Check the pre-update BF16 model and FP32 masters as well as changes to the parameters. Adam is nonlinear and uses clipping. Halving the external denominator doubles the raw policy gradient, with no corresponding factor required of the parameter delta. The probe samples roughly 1,024 evenly spaced elements per parameter and the first 32 channels of the first GDN input at every position. The boundary probe checks all input channels. Compare numerical errors with same-path repeats. The command flags gradient cosine below 0.99 or relative L2 above 0.15. These are broad regression checks. Use `--max-grad-relative-l2` to impose a tighter bound based on same-shape repeats. A cosine threshold alone cannot detect a constant scaling error.
 
 ## Timing and capacity
 
