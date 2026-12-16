@@ -1,7 +1,7 @@
 """GB10 integration probe. Each invocation starts a fresh learner on a deterministic fixture.
 
-See docs/long-context.md for the mount layout. Only synthetic numeric inputs
-are used. No runtime state is changed outside of the disposable learner.
+See docs/long-context.md for the mount layout. Use synthetic numeric inputs by default or select one masked SFT row
+from a mounted corpus. No runtime state is changed outside of the disposable learner.
 """
 
 import hashlib
@@ -123,6 +123,15 @@ def verify(learner, objective, plan, artifact):
         )
         for i, n in enumerate(lengths)
     ]
+    if n := plan.get("trajectory"):
+        if objective != "sft" or plan.get("one_shard") or plan.get("isolate"):
+            raise ValueError("The external trajectory control takes a single masked SFT objective")
+        with Path(os.environ.get("CORPUS", "/input.jsonl")).open() as source:
+            row = next((item for item in map(json.loads, source) if len(item["input_ids"]) == n), None)
+        if row is None:
+            raise ValueError(f"No masked row with {n} tokens in the supplied corpus")
+        lengths = (n,)
+        rows = [{"input_ids": row["input_ids"], "labels": row["labels"]}]
     limits = Budgets(**plan.get("limits", {}))
     samples = {"before": parameter_sample(learner, "param"), "live_before": replicated_sample(learner)}
     assert torch.equal(samples["before"].bfloat16().float(), samples["live_before"])
@@ -132,7 +141,8 @@ def verify(learner, objective, plan, artifact):
     coverage = torch.zeros_like(lp)
     gradients = torch.zeros((width, 32), device="cuda")
     hidden = torch.zeros_like(gradients)
-    offsets = {256: 0, 768: 256}
+    offsets = {padded(n): sum(map(padded, lengths[:i])) for i, n in enumerate(lengths)}
+    assert len(offsets) == len(lengths), "Probe rows require distinct padded lengths"
 
     def record(batch, states, **kw):
         result = original(batch, states, **kw)
