@@ -4,6 +4,8 @@ Use this opt-in learner when a single Qwen3.5-4B text trajectory is too large fo
 
 The static path requires two GB10s, one process per device, CP=2, TP=PP=DP=1, distributed Adam, full layer recomputation and zero dropout. It uses a fixed context group for the entire job. There is no reference model, KL penalty, KL loss or entropy gradient. Online training uses recorded behavior logprobs. Entropy remains a diagnostic.
 
+See the [measured results](long-context-results.md) and [reproducible controls](../experiments/static_context/README.md) before changing budgets.
+
 ## Prepare the hosts
 
 Use the [trainer image and assets](../recipes/README.md#prepare-the-trainers) and [pinned submodules](upstream.md). Run the same checkout and image on both Sparks. Keep disposable optimizer files on local NVMe. Allow at least 24 GiB of free scratch **in addition to** model exports and native checkpoints on each rank. Use a fresh output root for every run. For resume, mount a complete native checkpoint tree at the same path on both nodes.
