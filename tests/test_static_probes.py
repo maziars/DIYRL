@@ -40,3 +40,34 @@ class CapacityFixtures(unittest.TestCase):
         case.update(mode="rl", lengths=[5, 3], tail_row=0, dense=True)
         self.assertEqual(example(rows, case, 0)["loss_mask"], [1, 0, 0, 0, 0, 0, 0, 0])
         self.assertEqual(len(example(rows, case, 1)["input_ids"]), 3)
+
+
+class GateLaunchTests(unittest.TestCase):
+    def test_one_existing_choice_and_cleanup_on_failure(self):
+        from types import SimpleNamespace
+
+        from diyrl.long_context.gate_norm import _select, fixed_gates
+
+        choices = [
+            SimpleNamespace(kwargs={"BT": tile}, num_warps=warps) for tile in (16, 32) for warps in (4, 16)
+        ]
+        kernel = SimpleNamespace(fn=SimpleNamespace(configs=choices))
+        with self.assertRaisesRegex(RuntimeError, "gated norm launch"):
+            _select(kernel, 8)
+        with self.assertRaisesRegex(ValueError, "abort"):
+            with fixed_gates([_select(kernel, 16)]):
+                self.assertEqual(kernel.fn.configs, [choices[1]])
+                raise ValueError("abort")
+        self.assertIs(kernel.fn.configs, choices)
+
+    def test_unaudited_source_is_rejected(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from diyrl.long_context.gate_norm import bindings
+
+        module = SimpleNamespace(fused_norm_gate=SimpleNamespace(__file__=__file__))
+        with patch.dict(sys.modules, {"fla.modules": module}):
+            with self.assertRaisesRegex(RuntimeError, "Unsupported FLA"):
+                bindings()

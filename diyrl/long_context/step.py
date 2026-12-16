@@ -5,6 +5,8 @@ import math
 import torch
 import torch.distributed as dist
 
+from . import gate_norm
+
 
 def _agree(value, group):
     reports = [None] * dist.get_world_size(group)
@@ -159,6 +161,10 @@ def train_step(
         ),
         group,
     )
+    # Check both installed FLA implementations before any optimizer transfer.
+    launches = ()
+    if args.context_parallel_size == 2:
+        launches = validated(lambda: (gate_norm.bindings(), "gated-rmsnorm"), group)
     window = Window(swap, optimizer, group, notify)
     if budgets.policy == "never" and swap.evicted:
         window._transfer("reload")
@@ -182,18 +188,19 @@ def train_step(
 
     config.finalize_model_grads_func = finalize
     try:
-        result = (native or backend.train_one_step)(
-            args,
-            rollout_id,
-            step_id,
-            [Batches(iterator, plans, window, scale)],
-            model,
-            optimizer,
-            opt_param_scheduler,
-            num_microbatches,
-            step_global_batch_size,
-            microbatch_pbar,
-        )
+        with gate_norm.fixed_gates(launches):
+            result = (native or backend.train_one_step)(
+                args,
+                rollout_id,
+                step_id,
+                [Batches(iterator, plans, window, scale)],
+                model,
+                optimizer,
+                opt_param_scheduler,
+                num_microbatches,
+                step_global_batch_size,
+                microbatch_pbar,
+            )
     except BaseException:
         swap.abort()
         raise
