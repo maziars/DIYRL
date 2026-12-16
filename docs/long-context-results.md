@@ -57,3 +57,29 @@ The short probe took an SFT step and saved a native checkpoint, then ran RL with
 To distinguish an optimizer error from variation in backward, the CPU probe replayed Adam from each run's own observed reduced gradients and matching previous state. Across 12 checks, including clipping, restore and forced eviction, maximum first- and second-moment relative errors were 2.42e−7 and 1.30e−5. Maximum FP32 parameter error was 5.96e−8 absolute. Maximum relative error in the update itself was 0.055%. The spill verifier hashes all transferred bytes. Gradient and parameter comparisons in this section are sampled.
 
 The reference-free RL probe used the real Slime policy loss and a caller-supplied masked sum with an outer logical batch count of two. From identical initial weights, changing the per-rollout denominator from 262,144 to 131,072 changed the objective from 0.0004513265 to 0.0009026530. Relative to twice the original gradient, error was 1.35% and cosine 0.999961. The unmodified repeat varied by 2.32%. Corrected gather and head sharding gave identical scores, with gradient cosine 0.999583.
+
+## Short synthetic inputs
+
+Two rows of 247 and 515 seeded random IDs stress quarter boundaries and arbitrary next-token labels. With 256 and 768 padded positions, the packed learner receives 512 local positions. Splitting the pack yields 128 and 384. Before the short-projection fix, a layer trace found one to six changed BF16 elements per rank and row in the first GDN layer's narrow A and B projections. Their inputs agreed. All this happens before the convolution uses a trajectory boundary. The recurrent layers amplified the difference.
+
+The GB10 adapter now extends only those two matrix inputs to at least 512 rows. It immediately removes the extra projection outputs. No extra tokens enter attention, convolution, recurrence, loss or communication. At 512 or more local positions the code does no extra work. On this fixture every traced layer output then agreed between packed and separate forwards. The last projection and backward can still depend on shape.
+
+| Frozen comparison | Maximum score gap | Reduced gradient cosine | Relative L2 error |
+|---|---:|---:|---:|
+| SFT split, before | 0.041095 | 0.989261 | 14.62% |
+| SFT split, after | 0.00000191 | 0.998588 | 6.11% |
+| RL split, before | 0.041095 | 0.780491 | 67.20% |
+| RL split, after | 0.00000191 | 0.999887 | 2.31% |
+
+This fixture remains more sensitive to rounding than the real SFT rows. In particular the SFT difference exceeds the 0.71% same-shape repeat. The random-ID SFT comparison between stock CP=1 and CP=2 gave cosine 0.7475. Matching Flash raised it to 0.9990. For random-ID RL, the matched unsharded gradient cosine was 0.9846 with 60.2% relative error. The signed clipped objective is particularly sensitive here. A forward trace on the same short synthetic pack found the first difference between the two single-rank attention backends at layer 4's full-attention core. Between CP=2 and matched CP=1, the first differing output sampled on rank zero was the layer 2 GDN output projection. These results do not establish shape-independent BF16 execution, and tolerances measured on the real SFT rows should not be used to promise parity on arbitrary synthetic RL batches.
+
+## Online ALFWorld lifecycle
+
+The two-update sync check used two prompts × two samples, up to four environment actions, a 256-token response limit and 8,192-position Spark sidecars. Both learners imported the mounted upstream actor. The two CUDA SGLang processes served a versioned HF export with prefix caching, drained and exited before each training phase. The trainer deferred optimizer restore until after gradient synchronization. Both rounds verified the reload. The first round had only master weights to spill (7.83 GiB per rank). The second had 23.50 GiB with the Adam moments initialized.
+
+| Round | Serving publish | Rollouts | Release | Train including restore | Export after update |
+|---|---:|---:|---:|---:|---:|
+| 1 | 101.53 s | 27.57 s | 4.88 s | 77.43 s | 8.73 s |
+| 2 | 102.03 s | 20.41 s | 4.47 s | 44.05 s | 6.26 s |
+
+The run recorded both rollout batches, exported policies 0 through 2 and saved the native training checkpoint at iteration 2. All short episodes had zero reward and both group-centered gradients were zero. This demonstrates the lifecycle including publication and telemetry. Use the nonzero prepared objectives to verify training math. No Studio or sustained learning experiment was included.
