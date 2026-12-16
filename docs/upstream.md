@@ -27,7 +27,7 @@ When changing a pin, review each changed interface before updating its source ch
 
 The baseline was the public checkout at `aa18b5c` with its original Slime gitlink. The candidate used the upstream gitlink and the DIYRL adapter. Both ran the existing GB10 rc3 image, Qwen3.5-0.8B and the same preconverted fixed batches for two updates. A second pair used the same on-disk compilation cache. The comparison streamed every one of the 752,393,024 BF16 values in 320 exported HF tensors after each update. Identical inputs do not produce byte-identical exports across repeats.
 
-| Pair | Update 1 weight relative L2 | Update 2 weight relative L2 | Update 2 absolute gradient norm difference, relative |
+| Pair | Update 1 weight relative L2 | Update 2 weight relative L2 | Relative difference in update 2 gradient norm |
 |---|---:|---:|---:|
 | Fork versus fork | 1.916e−6 | 4.604e−6 | 0.0173% |
 | Fork versus upstream, same cache | 4.287e−7 | 3.318e−6 | 0.0137% |
@@ -36,3 +36,9 @@ The baseline was the public checkout at `aa18b5c` with its original Slime gitlin
 The same-cache pair had identical first loss (−0.3691132963). The second losses were 0.2638924718 and 0.2638924420. Maximum absolute weight difference was 3.815e−6 after each step. Migration drift was within these BF16 repeat controls. The measured fixed inputs exercise a smaller qualification model. The [4B context tests](long-context-results.md) use separate controls for the new training path.
 
 The mounted runtime check verified all reviewed Slime file hashes and the installed compiled packages. The packed 256-wide BF16 attention forward and backward passed on GB10 with the optional Megatron Bridge import blocked. The candidate repeat also ran with the legacy Bridge package directory hidden. The Bake plan resolves the original Megatron revision on Linux ARM64. A cold rebuild from the new archive remains a separate release check.
+
+## Live checks of the migrated stack
+
+* One Spark, Qwen3.5-0.8B. The fixed-batch learner restored iteration 2 from the merged training checkpoint, loaded its frozen reference, completed update 3 with loss 0.13390069, checkpointed again and refreshed SGLang via the tensor update endpoint. The fixed inputs bypass live episode sampling.
+* Two Sparks, Qwen3-4B-Instruct-2507, CP=1 and DP=2. Two live ALFWorld updates used colocated Slime IPC engines. On resume the publisher compared all 398 tensors with the previous HF export before admitting requests. Both Sparks generated another batch, released their serving memory, verified the optimizer restore and saved iteration 3. This is a lifecycle check. The short resumed batch had zero policy loss.
+* The separate [Qwen3.5-4B CP=2 check](long-context-results.md#online-alfworld-lifecycle) exercised disk-based SGLang workers and verified deferred optimizer reload.
