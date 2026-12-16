@@ -1,0 +1,156 @@
+"""Static CP accumulation using the pinned Slime/Megatron optimizer step."""
+
+import math
+
+import torch.distributed as dist
+
+
+def _agree(value, group):
+    reports = [None] * dist.get_world_size(group)
+    dist.all_gather_object(reports, value, group=group)
+    if any(r != reports[0] for r in reports[1:]):
+        raise RuntimeError(f"CP ranks disagree on update or optimizer transfer: {reports}")
+
+
+class Window:
+    """One forward/backward window. A generation spill can span the entire window."""
+
+    def __init__(self, swap, optimizer, group, notify):
+        self.swap, self.optimizer, self.group, self.notify = swap, optimizer, group, notify
+        self.finished = False
+
+    def _transfer(self, operation):
+        try:
+            result = self.swap.evict(self.optimizer) if operation == "evict" else self.swap.reload()
+        except Exception as exc:
+            _agree((operation, str(exc)), self.group)
+            raise
+        _agree((operation, None), self.group)
+        self.notify(operation, **result)
+
+    def before(self, evict):
+        if self.finished or not (self.swap.evicted or self.swap.resident):
+            raise RuntimeError("Invalid or failed optimizer window")
+        if evict and self.swap.resident:
+            self._transfer("evict")
+
+    def finish(self):
+        if self.finished:
+            raise RuntimeError("Gradient finalization ran twice")
+        if self.swap.evicted:
+            self._transfer("reload")
+        if not self.swap.resident:
+            raise RuntimeError("Cannot step with an unavailable optimizer")
+        self.finished = True
+
+
+class Batches:
+    def __init__(self, iterator, plans, window, scale):
+        self.iterator, self.plans, self.window, self.scale = iterator, iter(plans), window, scale
+
+    def get_next(self, keys):
+        evict, positions = next(self.plans)
+        self.window.notify("prepare", evict=evict)
+        self.window.before(evict)
+        batch = self.iterator.get_next([*keys, "targets"])
+        batch["token_scale"] = self.scale
+        batch["diyrl_notify"] = self.window.notify
+        self.window.notify("forward", positions=positions, resident=self.window.swap.resident)
+        return batch
+
+
+def train_step(
+    args,
+    rollout_id,
+    step_id,
+    data_iterator,
+    model,
+    optimizer,
+    opt_param_scheduler,
+    num_microbatches,
+    step_global_batch_size,
+    microbatch_pbar=None,
+    *,
+    swap,
+    budgets,
+    notify=lambda *_a, **_k: None,
+    native=None,
+):
+    from slime.backends.megatron_utils import model as backend
+    from slime.utils.distributed_utils import get_gloo_group
+
+    if (
+        args.overlap_grad_reduce
+        or args.overlap_param_gather
+        or args.calculate_per_token_loss
+        or args.allgather_cp
+        or args.recompute_loss_function
+        or args.data_pad_size_multiplier != 128
+        or args.kl_coef
+        or args.kl_loss_coef
+        or args.use_kl_loss
+        or args.ref_load
+        or args.entropy_coef
+        or args.ddp_average_in_collective
+        or not args.use_distributed_optimizer
+        or not args.accumulate_allreduce_grads_in_fp32
+        or args.context_parallel_size not in (1, 2)
+    ):
+        raise ValueError(
+            "Incompatible static-context optimizer, overlap, normalization or reference settings"
+        )
+    (iterator,) = data_iterator
+    (chunk,) = model
+    rows = iterator.rollout_data
+    packs = iterator.micro_batch_indices[iterator.offset : iterator.offset + num_microbatches]
+    plans = []
+    for pack in packs:
+        lengths = [rows["total_lengths"][i] for i in pack]
+        if any(n % 256 for n in lengths):
+            raise ValueError("Unaligned input bypassed the static context packer")
+        plans.append((budgets.requires_eviction(lengths), sum(lengths) // args.context_parallel_size))
+    if len(packs) != num_microbatches or not packs:
+        raise ValueError("Incomplete optimizer schedule")
+    group = get_gloo_group()
+    _agree((packs, plans, step_global_batch_size, swap.resident, swap.evicted), group)
+    window = Window(swap, optimizer, group, notify)
+    if budgets.policy == "never" and swap.evicted:
+        window._transfer("reload")
+    scale = None
+    if rows.get("targets") is not None:
+        count = sum(rows["loss_masks"][i].sum() for pack in packs for i in pack)
+        if not count:
+            raise ValueError("No supervised tokens in this optimizer update")
+        scale = step_global_batch_size / count
+    config = backend.get_model_config(chunk)
+    original = config.finalize_model_grads_func
+    config.grad_scale_func = optimizer.scale_loss
+    config.timers = None
+
+    def finalize(*a, **kw):
+        notify("sync")
+        backend.finalize_model_grads(*a, **kw)
+        notify("reduced")
+        window.finish()
+        notify("optimizer")
+
+    config.finalize_model_grads_func = finalize
+    try:
+        result = (native or backend.train_one_step)(
+            args,
+            rollout_id,
+            step_id,
+            [Batches(iterator, plans, window, scale)],
+            model,
+            optimizer,
+            opt_param_scheduler,
+            num_microbatches,
+            step_global_batch_size,
+            microbatch_pbar,
+        )
+    finally:
+        config.finalize_model_grads_func = original
+    if not window.finished or not math.isfinite(float(result[1])):
+        raise RuntimeError("CP step failed, discard process state and resume from a durable checkpoint")
+    notify("complete")
+    return result

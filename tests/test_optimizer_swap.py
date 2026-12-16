@@ -2,6 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -36,6 +37,17 @@ class OptimizerSwapTests(unittest.TestCase):
             for restored, original in zip((master, first, second), originals, strict=True):
                 self.assertTrue(torch.equal(restored, original))
 
+    def test_disk_capacity_is_checked_before_releasing_any_tensor(self):
+        with TemporaryDirectory() as directory:
+            master = torch.ones(8)
+            swap = OptimizerSwap(Path(directory))
+            with patch("diyrl.gb10.optimizer_swap.shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+                with self.assertRaisesRegex(RuntimeError, "free bytes"):
+                    swap.evict(_optimizer(master, master.clone(), master.clone()))
+            self.assertTrue(swap.resident)
+            self.assertEqual(master.sum().item(), 8)
+            self.assertFalse(list(Path(directory).iterdir()))
+
     def test_shared_storage_is_rejected_before_mutation(self):
         master, second = torch.zeros(4), torch.zeros(4)
         with TemporaryDirectory() as directory:
@@ -57,6 +69,7 @@ class OptimizerSwapTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "SHA-256"):
                 swap.reload()
             self.assertFalse(swap.resident)
+            self.assertFalse(spill.exists())
             with self.assertRaisesRegex(RuntimeError, "completed spill"):
                 swap.reload()
 

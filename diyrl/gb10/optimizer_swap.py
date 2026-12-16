@@ -1,4 +1,4 @@
-"""Spill a Megatron optimizer's CUDA tensors to rank-local scratch between updates.
+"""Spill a Megatron optimizer's CUDA tensors to rank-local scratch between phases.
 
 The native Megatron checkpoint remains the recovery source. A failed spill or
 reload poisons this instance because some tensor storages may have changed.
@@ -56,7 +56,20 @@ class OptimizerSwap:
     def resident(self) -> bool:
         return self._state == "resident"
 
+    def _discard_failed_spill(self):
+        # A partially restored optimizer must never become resident again.
+        # The native model checkpoint is the only recovery source.
+        if self._state == "failed" and self._file is not None:
+            with suppress(OSError):
+                self._file.unlink(missing_ok=True)
+
     def evict(self, optimizer) -> dict:
+        try:
+            return self._evict(optimizer)
+        finally:
+            self._discard_failed_spill()
+
+    def _evict(self, optimizer) -> dict:
         import torch
 
         if not self.resident:
@@ -117,6 +130,12 @@ class OptimizerSwap:
         return {"bytes": total, "tensors": len(layout), "seconds": monotonic() - started}
 
     def reload(self) -> dict:
+        try:
+            return self._reload()
+        finally:
+            self._discard_failed_spill()
+
+    def _reload(self) -> dict:
         import torch
 
         if not self.evicted:
