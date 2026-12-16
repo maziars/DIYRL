@@ -10,6 +10,7 @@ import sys
 import tomllib
 from urllib.parse import urlsplit
 
+from diyrl.long_context import options
 from diyrl.prepare_assets import MODELS, RECEIPT, tree_digest
 from diyrl.profiles import PROFILES, QWEN3, QWEN35_4B
 
@@ -70,6 +71,18 @@ def command(args, inventory):
            "--hf-checkpoint", str(hf), "--megatron-checkpoint", str(megatron),
            "--prompt-data", str(data / "train.jsonl"), "--environment-root", str(data / "alfworld_data"),
            "--last-iteration", str(args.last_iteration), "--output", str(args.output)]
+    static = args.context_parallel_size == 2
+    limits = options.budgets(args)
+    if static:
+        if nodes != 2 or args.model != QWEN35_4B:
+            raise ValueError("Static context training requires the two-Spark Qwen3.5-4B recipe")
+        cmd.extend(["--context-parallel-size", "2", "--resident-tokens-per-gpu", str(limits.resident),
+                    "--evicted-tokens-per-gpu", str(limits.evicted), "--optimizer-eviction", limits.policy,
+                    "--gdn", args.gdn])
+        if args.pg_reducer:
+            cmd.extend(["--pg-reducer", args.pg_reducer])
+    elif limits != options.Budgets() or args.gdn != "heads" or args.pg_reducer:
+        raise ValueError("Long-context options require --context-parallel-size 2")
     short_4b = args.smoke and args.model in (QWEN3, QWEN35_4B)
     disk = slots > 0 and adapters[0] == "disk-sidecar"
     if disk:
@@ -86,7 +99,7 @@ def command(args, inventory):
     if short_4b:
         cmd.extend(["--prompts-per-update", "2", "--samples-per-prompt", "2", "--env-steps", "4",
                     "--rollout-response-tokens", "256", "--context-length", "8192",
-                    "--entropy-coef", "0.01", "--save-interval", "2"])
+                    "--entropy-coef", "0" if static else "0.01", "--save-interval", "2"])
     if mac:
         cmd.extend(["--generation-worker", origin(inventory["generation_worker"])])
     if mac or disk:
@@ -123,6 +136,8 @@ def main(argv=None):
     parser.add_argument("--resume-from", type=Path, help="Complete native optimizer checkpoint root")
     parser.add_argument("--resume-prompt-sha256", help="Original prompt SHA-256 for a historical checkpoint without a saved cursor")
     parser.add_argument("--wandb-project", help="Enable online W&B logging in this project")
+    parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
+    options.add_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-command", action="store_true", help="Print the shell-quoted trainer command (default)")
     mode.add_argument("--run", action="store_true", help="Launch the printed command in this Python environment")

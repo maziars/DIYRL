@@ -59,6 +59,22 @@ class ReleaseRecipesTests(unittest.TestCase):
         with patch.object(sys, "argv", cmd[2:]):
             return arguments()
 
+    def test_static_cp_is_opt_in_for_all_two_spark_placements(self):
+        for inventory, generation in (("two-sparks.toml","spark"),("two-sparks-mac.toml","mac"),
+                                      ("two-sparks-mac.toml","both")):
+            args = self.parsed(self.inventory(inventory), "--model", QWEN35_4B, "--smoke", "--generation",
+                               generation, "--context-parallel-size", "2", "--resident-tokens-per-gpu", "78208",
+                               "--pg-reducer", "my_project.loss.reduce")
+            self.assertEqual(args.entropy_coef, 0.0)
+            cmd = trainer_command(args)
+            for key,value in (("--context-parallel-size","2"),("--spec","diyrl.long_context.spec"),
+                              ("--max-tokens-per-gpu","78208"),("--log-probs-chunk-size","128"),
+                              ("--custom-pg-loss-reducer-function-path","my_project.loss.reduce")):
+                self.assertEqual(cmd[cmd.index(key)+1],value)
+            self.assertNotIn("--ref-load",cmd)
+            self.assertNotIn("--use-kl-loss",cmd)
+            self.assertIn("--use-rollout-logprobs",cmd)
+
     def test_all_generators_in_each_inventory_participate_by_default(self):
         for nodes, stem in ((1, "one-spark"), (2, "two-sparks")):
             for mac in (False, True):

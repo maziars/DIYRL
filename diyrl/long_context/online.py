@@ -91,3 +91,21 @@ def training_window(actor):
         yield
     finally:
         model.train_one_step = original
+
+
+def skip_disabled_kl(args, rollout_id, rollout_data):
+    """Slime averages this unsharded placeholder even on a rank with zero local targets."""
+    if args.kl_coef or args.use_kl_loss:
+        raise RuntimeError("Expected reference-free static training")
+    rollout_data.pop("kl", None)
+
+
+def init(args):
+    """Apply the same GB10 ceiling as prepared training after Ray selects a device."""
+    import torch
+
+    from diyrl.gb10 import streaming_save
+
+    total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+    torch.cuda.set_per_process_memory_fraction(min(1, 94 * 2**30 / total))
+    streaming_save.configure(args)
