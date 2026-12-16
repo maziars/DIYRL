@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 
 from diyrl.generation.hybrid_metrics import record_gaps
-from diyrl.long_context import loss
+from diyrl.long_context import gate_norm, loss
 from diyrl.long_context.packing import Budgets, padded
 from diyrl.long_context.trainer import initialize
 
@@ -278,7 +278,7 @@ def verify(learner, objective, plan, artifact):
     return {**result, "objective": objective, "oracle": oracle, "targets": expected}
 
 
-def match_flash_backend(learner):
+def match_flash_backend(learner, *, groups=1):
     """Ablate TE versus PyTorch Flash without changing the CP=1 recipe or splitting heads."""
     from megatron.core.utils import unwrap_model
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -299,9 +299,17 @@ def match_flash_backend(learner):
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             for start, end in zip(cu[:-1], cu[1:], strict=True):
                 q, k, v = (x[start:end].contiguous().transpose(0, 1)[None] for x in (query, key, value))
-                attn = torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, is_causal=True, enable_gqa=True
-                )
+                # Keep all Q/K/V and all gradients on one GPU. Optionally
+                # match the number of heads per Flash launch in the CP=2 path.
+                pieces = [
+                    torch.nn.functional.scaled_dot_product_attention(
+                        qh, kh, vh, is_causal=True, enable_gqa=True
+                    )
+                    for qh, kh, vh in zip(
+                        q.chunk(groups, dim=1), k.chunk(groups, dim=1), v.chunk(groups, dim=1), strict=True
+                    )
+                ]
+                attn = torch.cat(pieces, dim=1) if groups > 1 else pieces[0]
                 rows.append(attn[0].transpose(0, 1).reshape(end - start, -1))
         return torch.cat(rows)
 
@@ -336,14 +344,17 @@ def main():
         reducer="__main__.fixed_sum",
     )
     try:
-        if plan.get("match_flash"):
-            match_flash_backend(learner)
+        matched = plan.get("match_flash_groups", False)
+        if matched or plan.get("match_flash"):
+            match_flash_backend(learner, groups=2 if matched else 1)
         if plan.get("check_boundary"):
             from check_boundary import check
 
-            check(learner)
+            with gate_norm.fixed_gates(gate_norm.bindings()):
+                check(learner)
         for objective in plan.get("objectives", ["sft", "rl"]):
-            record = verify(learner, objective, plan, folder / f"update-{learner.iteration + 1}.pt")
+            with gate_norm.fixed_gates(gate_norm.bindings() if matched else ()):
+                record = verify(learner, objective, plan, folder / f"update-{learner.iteration + 1}.pt")
             print(json.dumps(record), flush=True)
             with (folder / "checks.jsonl").open("a") as stream:
                 print(json.dumps(record), file=stream)
