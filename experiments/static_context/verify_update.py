@@ -124,8 +124,8 @@ def verify(learner, objective, plan, artifact):
         for i, n in enumerate(lengths)
     ]
     if requested := plan.get("trajectory"):
-        if objective != "sft" or plan.get("one_shard") or plan.get("isolate"):
-            raise ValueError("The external trajectory control requires masked SFT")
+        if plan.get("one_shard") or plan.get("isolate"):
+            raise ValueError("The external trajectory control needs the original masks")
         lengths = (requested,) if isinstance(requested, int) else tuple(requested)
         corpus = {}
         with Path(os.environ.get("CORPUS", "/input.jsonl")).open() as source:
@@ -136,6 +136,32 @@ def verify(learner, objective, plan, artifact):
         if missing := set(lengths) - corpus.keys():
             raise ValueError(f"No masked rows of length {missing} in the supplied corpus")
         rows = [corpus[n] for n in lengths]
+        if objective == "rl":
+            # A frozen teacher-forced score is an alignment fixture, never
+            # evidence of a real sampling distribution. Keep rewards synthetic.
+            if len(rows) != 2:
+                raise ValueError("The external RL control needs two trajectories")
+            path = Path(plan["frozen_scores"])
+            if not path.is_absolute():
+                path = Path(os.environ["ARTIFACT_ROOT"]) / path
+            frozen = torch.load(path, map_location="cpu", weights_only=True)
+            if frozen["lp"].shape != (sum(map(padded, lengths)),):
+                raise ValueError("Expected scores from the matching packed SFT control")
+            start = 0
+            for i, n in enumerate(lengths):
+                labels = rows[i].pop("labels")
+                ids = rows[i]["input_ids"]
+                if any(y not in (-100, token) for y, token in zip(labels, ids, strict=True)):
+                    raise ValueError("RL targets must be the recorded token IDs")
+                rows[i].update(
+                    loss_mask=[int(y != -100) for y in labels[1:]],
+                    rollout_log_probs=frozen["lp"][start + 1 : start + n].tolist(),
+                    advantages=1.0 if not i else -1.0,
+                    source_name={
+                        "diyrl_generation": {"episode_backend": "cuda", "spans": [(0, n - 1, "cuda", 0)]}
+                    },
+                )
+                start += padded(n)
     limits = Budgets(**plan.get("limits", {}))
     samples = {"before": parameter_sample(learner, "param"), "live_before": replicated_sample(learner)}
     assert torch.equal(samples["before"].bfloat16().float(), samples["live_before"])
@@ -223,7 +249,8 @@ def verify(learner, objective, plan, artifact):
             values = lp[start + n - len(mask) : start + n][mask]
             assert (coverage[start + n - len(mask) : start + padded(n)] == 1).all()
             adv = row["advantages"]
-            ratio = (values + 11).exp()
+            old = torch.tensor(row["rollout_log_probs"], device=lp.device)
+            ratio = (values - old[mask]).exp()
             oracle -= torch.minimum(ratio * adv, ratio.clamp(0.8, 1.28) * adv).sum().item()
         expected += int(mask.sum())
     oracle /= expected if objective == "sft" else len(rows) * denominator
