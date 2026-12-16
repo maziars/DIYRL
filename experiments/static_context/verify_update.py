@@ -29,7 +29,7 @@ def fixed_sum(lengths, response_lengths, masks, per_token):
     return lambda values: reduce(values.float()) / denominator
 
 
-def example(n, objective, index, *, isolate, perturb):
+def example(n, objective, index, *, isolate, perturb, one_shard):
     rng = torch.Generator().manual_seed(271 + index)
     ids = torch.randint(11, 4500, (n,), generator=rng).tolist()
     if index == 0 and perturb:
@@ -40,6 +40,7 @@ def example(n, objective, index, *, isolate, perturb):
         int(
             (t % 11 == 1 or t in (q - 1, q, q + 1, 2 * q, 3 * q - 1, 3 * q, 3 * q + 1))
             and not (isolate and index == 0)
+            and (not one_shard or q < t <= 3 * q)
         )
         for t in range(start, n)
     ]
@@ -112,7 +113,14 @@ def verify(learner, objective, plan, artifact):
     cp = mpu.get_context_parallel_world_size()
     lengths = (247, 515)
     rows = [
-        example(n, objective, i, isolate=plan.get("isolate", False), perturb=plan.get("perturb", False))
+        example(
+            n,
+            objective,
+            i,
+            isolate=plan.get("isolate", False),
+            perturb=plan.get("perturb", False),
+            one_shard=plan.get("one_shard", False),
+        )
         for i, n in enumerate(lengths)
     ]
     limits = Budgets(**plan.get("limits", {}))
@@ -206,6 +214,8 @@ def verify(learner, objective, plan, artifact):
         expected += int(mask.sum())
     oracle /= expected if objective == "sft" else len(rows) * denominator
     if objective == "rl":
+        if plan.get("one_shard"):
+            assert num == (expected if rank == 1 else 0)
         actual = torch.tensor(num, device="cuda")
         dist.all_reduce(actual)
         assert int(actual) == expected
