@@ -32,12 +32,19 @@ class Window:
         self.finished = False
 
     def _transfer(self, operation):
-        try:
+        def transfer():
             result = self.swap.evict(self.optimizer) if operation == "evict" else self.swap.reload()
-        except Exception as exc:
-            _agree((operation, str(exc)), self.group)
+            if operation == "reload" and result.get("verified") is not True:
+                raise RuntimeError("Optimizer restore did not verify the local shard")
+            # Shards may have different byte counts. Require the same operation
+            # and success on every rank, even when only one disk failed.
+            return result, operation
+
+        try:
+            result = validated(transfer, self.group)
+        except BaseException:
+            self.swap.abort()
             raise
-        _agree((operation, None), self.group)
         self.notify(operation, **result)
 
     def before(self, evict):

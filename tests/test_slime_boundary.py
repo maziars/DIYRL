@@ -33,7 +33,6 @@ class SlimeBoundary(unittest.TestCase):
         self.assertIn("actor_cls", [p.arg for p in factory.args.args])
         self.assertNotIn("phaseswap_evict", (SLIME / "slime/ray/actor_group.py").read_text())
 
-
     def test_first_weight_per_fused_layer_category(self):
         from diyrl.gb10.replay import representative_names
 
@@ -43,4 +42,4 @@ class SlimeBoundary(unittest.TestCase):
             "model.layers.2.mlp.linear_fc1.layer_norm_weight",
             "model.layers.2.self_attention.linear_proj.weight",
         ]
-        self.assertEqual(representative_names(names), {names[0],names[1],names[3]})
+        self.assertEqual(representative_names(names), {names[0], names[1], names[3]})

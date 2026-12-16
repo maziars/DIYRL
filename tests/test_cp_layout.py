@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -32,6 +33,31 @@ def _peer(rank, init):
                 assert "disagree" in str(exc)
             else:
                 raise AssertionError("Ranks accepted incompatible updates")
+        # A bad local shard must invalidate the good peer too, even if the
+        # latter completed its own reload and removed its temporary file.
+        from diyrl.gb10.optimizer_swap import OptimizerSwap
+        from diyrl.long_context.step import Window
+
+        with tempfile.TemporaryDirectory() as scratch:
+            swap = OptimizerSwap(Path(scratch))
+            master = torch.arange(8, dtype=torch.float32)
+            opt = SimpleNamespace(
+                optimizer=SimpleNamespace(state={}),
+                shard_fp32_from_float16_groups=[[master]],
+            )
+            window = Window(swap, opt, group, lambda *a, **kw: None)
+            window.before(True)
+            if rank == 1:
+                next(Path(scratch).iterdir()).write_bytes(b"short read")
+            try:
+                window.finish()
+            except RuntimeError as exc:
+                assert "Optimizer spill length" in str(exc)
+            else:
+                raise AssertionError("An incomplete restore permitted an optimizer step")
+            assert not swap.resident and not swap.evicted and not window.finished
+            assert not list(Path(scratch).iterdir())
+
         lengths = (8, 20, 4)
         timeline = torch.arange(32 * 8, dtype=torch.float32).view(32, 8)
         x = zigzag(timeline, lengths, rank).requires_grad_()

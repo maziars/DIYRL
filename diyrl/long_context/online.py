@@ -81,8 +81,6 @@ def training_window(actor):
         if event in ("forward", "evict", "reload"):
             logger.info("CP %s %s", event, stats)
 
-    compat.check(compat.MODEL, model)
-    compat.check(compat.LOSS)
     original = model.train_one_step
     model.train_one_step = partial(
         train_step, native=original, swap=actor.phase_swap, budgets=actor.args.diyrl_budgets, notify=log
@@ -106,6 +104,7 @@ def init(args):
 
     from diyrl.gb10 import streaming_save
 
+    compat.check_learner()
     total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
     torch.cuda.set_per_process_memory_fraction(min(1, 94 * 2**30 / total))
     streaming_save.configure(args)

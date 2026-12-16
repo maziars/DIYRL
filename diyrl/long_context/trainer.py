@@ -35,8 +35,7 @@ def initialize(
     from slime.utils.arguments import get_slime_extra_args_provider
     from slime.utils.distributed_utils import init_gloo_group
 
-    compat.check(compat.MODEL, model)
-    compat.check(compat.LOSS)
+    compat.check_learner()
     world = int(os.environ["WORLD_SIZE"])
     if world not in (1, 2) or updates <= 0 or not 0 < memory_gib or not lr > 0:
         raise ValueError("Expected one or two ranks and positive updates, memory and learning rate")

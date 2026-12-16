@@ -27,3 +27,17 @@ def check(relative, module=None):
         raise RuntimeError(
             f"Unsupported Slime source at {path}. Check submodule sync and review the DIYRL adapter."
         )
+
+
+def check_learner():
+    """Verify the actual imported call sites before constructing a CP optimizer."""
+    from importlib import import_module
+
+    for path in (
+        MODEL,
+        LOSS,
+        "slime/backends/megatron_utils/data.py",
+        "slime/backends/megatron_utils/cp_utils.py",
+        "slime/utils/dp_schedule.py",
+    ):
+        check(path, import_module(path.removesuffix(".py").replace("/", ".")))

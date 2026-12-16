@@ -21,7 +21,8 @@ Validated against the full-logits path (fwd 9.5e-7; grads = full path within
 bf16 rounding, cosine 1.0).
 
 Scope/assumptions (asserted at runtime; falls back to the original otherwise):
-rollout temperature == 1.0, no top-p replay mask, context_parallel_size == 1.
+rollout temperature == 1.0, no top-p replay mask. Static CP=2 takes a
+separate path through diyrl.long_context.loss.score for shifted target ownership.
 Entropy is returned as a metric only (entropy_coef must be 0; entropy gradient
 is not supported and raises if requested).
 """
