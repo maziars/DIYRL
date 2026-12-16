@@ -1,0 +1,63 @@
+# Static context checks on GB10
+
+These are disposable, full-parameter updates. Use the [long-context guide](../../docs/long-context.md) for container setup, model conversion and rank environment. Use a fresh learner for each case. Both nodes need the same mounted checkout and plan. Set `CHECKPOINT_ROOT` to a host-local SSD path and `RUN_RANK_DIR` to a **different** log directory per host. Never use a training output path for a probe. In a nas-artifacts deployment, the wrapper sets both variables.
+
+## Frozen input and next-update checks
+
+Mount the BF16 model at `/model`, the converted torch_dist release at `/release` and the selected JSON object at `/plan.json`. The script also accepts `HF`, `MEGATRON` and `PLAN` as path overrides. From the checkout, run the following on each rank.
+
+```bash
+python3 -u experiments/static_context/verify_update.py > "$RUN_RANK_DIR/console.log" 2>&1
+```
+
+| Case | Plan | Ranks |
+|---|---|---:|
+| Baseline, native save after SFT and uninterrupted RL step | `{"save":1}` | 2 |
+| Repeated BF16 run with both boundary probes | `{"check_boundary":true}` | 2 |
+| Gather with summed adjoint | `{"gdn":"gather"}` | 2 |
+| One Spark with unmodified Slime attention | `{}` | 1 |
+| Separate microbatches within the same update | `{"limits":{"resident":384,"policy":"never"}}` | 2 |
+| Only rank one owns targets | `{"one_shard":true}` | 2 |
+| No optimizer transfer | `{"limits":{"policy":"never"}}` | 2 |
+| Forced optimizer transfer | `{"limits":{"policy":"always"}}` | 2 |
+| Double the RL gradient | `{"denominator":131072}` | 2 |
+| Ignore the first row | `{"isolate":true,"objectives":["sft"]}` | 2 |
+| Also perturb the entire first row | `{"isolate":true,"perturb":true,"objectives":["sft"]}` | 2 |
+| Resume from both baseline shards on NAS | `{"resume":"RUN_ID","objectives":["rl"]}` | 2 |
+
+For CP=1 set `WORLD_SIZE=1` and `RANK=0`. For resume, wait for the merged checkpoint. The probe looks in `$ARTIFACT_ROOT/projects/diyrl/runs/RUN_ID/checkpoints/diyrl/train`. On a different filesystem, use an absolute native checkpoint path for `resume`. The Python probe has its own fixed input sequence. Use the CLI's prefix cursor when consuming prepared JSONL.
+
+Rank zero writes `update-1.pt` for SFT and `update-2.pt` for RL. Both ranks log an independent masked objective calculation in `checks.jsonl`. Compare like update numbers from separate runs.
+
+```bash
+python3 experiments/static_context/compare_updates.py "$BASE/update-1.pt" "$GATHER/update-1.pt"
+python3 experiments/static_context/compare_updates.py "$BASE/update-2.pt" "$RESUMED/update-2.pt" --case resume
+python3 experiments/static_context/compare_updates.py "$BASE/update-2.pt" "$HALF/update-2.pt" --case half-denominator
+python3 experiments/static_context/compare_updates.py "$MASKED/update-1.pt" "$CHANGED/update-1.pt" --case isolation
+```
+
+The first update starts at identical frozen weights. The next update includes numerical changes introduced by the first. Check the pre-update BF16 model and FP32 masters as well as changes to the parameters. Adam is nonlinear and uses clipping. Halving the external denominator doubles the raw policy gradient, with no corresponding factor required of the parameter delta. The probe samples roughly 1,024 evenly spaced elements per parameter and the first 32 channels of the first GDN input at every position. The boundary probe checks all input channels. Compare numerical errors with same-path repeats. A cosine threshold alone cannot detect a constant scaling error.
+
+## Timing and capacity
+
+Mount one masked SFT row per line at `/input.jsonl`, with `input_ids` and `labels` as in the learner guide. This probe selects the first row of each requested length and fails on a missing length. Each case is an entire update. Example `/plan.json` for a corpus with the listed lengths follows.
+
+```json
+{"cases":[
+  {"mode":"sft","lengths":[29511]},
+  {"mode":"sft","lengths":[29511]},
+  {"mode":"rl","lengths":[29511]},
+  {"mode":"sft","lengths":[97499,29002,29511],"budget":78208},
+  {"mode":"rl","lengths":[97499,29002,29511],"budget":78208,"dense":true},
+  {"mode":"sft","lengths":[239744],"masked_tail":22400,"tidy":true},
+  {"mode":"rl","lengths":[239744],"masked_tail":22400,"tidy":true}
+]}
+```
+
+```bash
+python3 -u experiments/static_context/benchmark.py > "$RUN_RANK_DIR/console.log" 2>&1
+```
+
+The first step initializes Adam. Repeat a shape to separate first-use compilation from steady execution. The benchmark records synchronized phase boundaries, peak allocated and reserved GiB, and Linux MemAvailable sampled every 0.5 seconds in `memory.jsonl`. The `forward` mark is after any spill. `backward` starts after the loss is computed. `sync` starts final gradient synchronization. `reduced` ends it. `optimizer` follows verified reload, and `complete` includes the optimizer step and metric reduction. Sum multiple forward and backward intervals within one update. Compare critical-path time using the slower rank. `tidy` clears unused allocator blocks before timing. `dense` supervises one in four response positions, excluding the added tail.
+
+RL uses the production Slime loss and telemetry with artificial behavior scores of −1.5 and synthetic advantages. These cases measure capacity and do not evaluate policy quality. For a real RL update, use recorded behavior scores and precomputed advantages with the prepared learner or run the online recipe.
