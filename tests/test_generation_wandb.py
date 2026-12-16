@@ -53,7 +53,7 @@ class GenerationWandBTest(unittest.TestCase):
         from diyrl.generation import trainer
         from diyrl.profiles import QWEN3
 
-        args = SimpleNamespace(actor_num_nodes=1, use_wandb=True, rollout_global_dataset=False,
+        args = SimpleNamespace(actor_num_nodes=1, context_parallel_size=1, use_wandb=True, rollout_global_dataset=False,
                                rollout_function_path="diyrl.generation.rollout.collect")
         env = {"DIYRL_MODEL": QWEN3, "DIYRL_SPARK_GENERATION_SLOTS": "0", "DIYRL_ROLLOUT_SCHEDULE": "sync",
                "DIYRL_SPARK_ADAPTER": "none", "LOG_DIR": "."}
