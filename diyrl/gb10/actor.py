@@ -42,6 +42,14 @@ class SparkActor(upstream.MegatronTrainRayActor):
             raise TypeError("Slime did not construct the DIYRL actor backup")
         # A reference load or a resumed optimizer can leave stale BF16 weights
         # in the live model. Materialize before *any* policy publication.
+        if getattr(args, "diyrl_static_context", False):
+            from .chunked_logprob import _install_passthrough
+            from .optimizer_swap import OptimizerSwap
+            from diyrl.generation.hybrid_metrics import install
+
+            install()
+            _install_passthrough(self.model)
+            self.phase_swap = OptimizerSwap(Path(os.environ["LOG_DIR"]) / "phase-swap" / f"rank-{args.rank}")
         self.restore_masters()
         self._active_model_tag = "actor"
         self.weights_backuper.backup("actor")
@@ -63,6 +71,11 @@ class SparkActor(upstream.MegatronTrainRayActor):
             super()._switch_model(target_tag)
 
     def train_actor(self, rollout_id, rollout_data, external_data=None):
+        if getattr(self.args, "diyrl_static_context", False):
+            from diyrl.long_context.online import training_window
+
+            with training_window(self):
+                return super().train_actor(rollout_id, rollout_data, external_data)
         if not os.environ.get("DIYRL_FIXED_BATCHES"):
             return super().train_actor(rollout_id, rollout_data, external_data)
         from .replay import capture_step

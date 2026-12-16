@@ -21,7 +21,8 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 import uuid
 
-from diyrl.profiles import PROFILES, QWEN35, slime_model_arguments
+from diyrl.profiles import PROFILES, QWEN35, QWEN35_4B, slime_model_arguments
+from diyrl.long_context import options
 from diyrl.generation.config import SPARK_PHASE_TIMEOUT
 from diyrl.generation.pipeline import CHECKPOINT_CADENCES
 
@@ -87,7 +88,18 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--dashboard-url", default="http://127.0.0.1:8265")
     parser.add_argument("--proxy-port", type=int, default=18080)
     parser.add_argument("--router-port", type=int, default=30000)
+    parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
+    options.add_options(parser)
     args = parser.parse_args()
+    if args.context_parallel_size == 2:
+        if args.model != QWEN35_4B or args.trainer_nodes != 2 or args.entropy_coef or args.fixed_batches:
+            parser.error("Static CP requires two Sparks, Qwen3.5-4B, online rollouts and zero entropy coefficient")
+        try:
+            options.budgets(args)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif (args.pg_reducer or args.gdn != "heads" or options.budgets(args) != options.Budgets()):
+        parser.error("Long-context budgets, eviction and loss settings require --context-parallel-size 2")
     args.async_rollout = args.rollout_mode == "async"
     if args.spark_generation_slots is None:
         args.spark_generation_slots = 4 if args.trainer_nodes == 2 and not args.generation_worker else 0
@@ -243,6 +255,11 @@ def arguments() -> argparse.Namespace:
 def trainer_command(args: argparse.Namespace) -> list[str]:
     profile = PROFILES[args.model]
     model_args = slime_model_arguments(SLIME, args.model)
+    cp = getattr(args, "context_parallel_size", 1)
+    limit = profile.max_tokens_per_gpu
+    if cp == 2:
+        model_args = options.model_args(model_args)
+        limit = options.budgets(args).pack_limit
     output = args.output
     generate = (
         "diyrl.environments.alfworld.generate" if args.environment_root
@@ -286,7 +303,7 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         "--actor-num-nodes", str(args.trainer_nodes), "--actor-num-gpus-per-node", "1",
         *placement, "--num-gpus-per-node", "1", "--no-offload-train",
         "--hf-checkpoint", str(args.hf_checkpoint),
-        "--ref-load", str(args.megatron_checkpoint),
+        *(["--ref-load", str(args.megatron_checkpoint)] if cp == 1 else ["--seq-length", "262144"]),
         "--load", str(args.resume_from or args.megatron_checkpoint),
         "--save", str(output / "train"), "--save-interval", str(args.save_interval),
         "--save-hf", str(output / "policies/rollout-{rollout_id}"),
@@ -302,21 +319,23 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         "--label-key", "label", "--metadata-key", "metadata", "--rollout-shuffle",
         "--num-rollout", str(args.last_iteration + 1), "--rollout-batch-size", str(args.prompts_per_update),
         "--n-samples-per-prompt", str(args.samples_per_prompt), "--rollout-max-response-len", str(args.rollout_response_tokens),
-        "--global-batch-size", str(args.prompts_per_update * args.samples_per_prompt), "--balance-data",
+        "--global-batch-size", str(args.prompts_per_update * args.samples_per_prompt),
+        *(["--balance-data"] if cp == 1 else []),
         "--rollout-temperature", "1.0", "--rollout-top-p", "1.0",
         "--optimizer", "adam", "--lr", "1e-6", "--lr-decay-style", "constant",
         "--weight-decay", "0.01", "--adam-beta1", "0.9", "--adam-beta2", "0.98",
         "--advantage-estimator", "grpo", "--entropy-coef", str(args.entropy_coef),
         "--eps-clip", "0.2", "--eps-clip-high", "0.28", "--eps-clip-c", "10.0",
         "--tensor-model-parallel-size", "1", "--pipeline-model-parallel-size", "1",
-        "--context-parallel-size", "1", "--expert-model-parallel-size", "1",
+        "--context-parallel-size", str(cp), "--expert-model-parallel-size", "1",
         "--expert-tensor-parallel-size", "1", "--recompute-granularity", "full",
         "--recompute-method", "uniform", "--recompute-num-layers", "1",
-        "--use-dynamic-batch-size", "--max-tokens-per-gpu", str(profile.max_tokens_per_gpu),
+        "--use-dynamic-batch-size", "--max-tokens-per-gpu", str(limit),
         "--log-probs-chunk-size", "1024",
         "--attention-dropout", "0.0", "--hidden-dropout", "0.0",
         "--attention-softmax-in-fp32", "--attention-backend", "flash",
-        "--use-kl-loss", "--kl-loss-coef", "0.001", "--kl-loss-type", "low_var_kl",
+        *(["--use-kl-loss", "--kl-loss-coef", "0.001", "--kl-loss-type", "low_var_kl"] if cp == 1
+          else ["--kl-coef", "0", "--kl-loss-coef", "0"]),
         "--accumulate-allreduce-grads-in-fp32", "--empty-unused-memory-level", "1",
         "--seed", "1234", "--rollout-seed", str(ROLLOUT_SEED),
         "--rollout-num-gpus-per-engine", "1", "--sglang-mem-fraction-static", str(args.sglang_mem_fraction_static),
@@ -329,8 +348,11 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
     if slots := getattr(args, "trajectory_slots", None):
         command.extend(["--sglang-server-concurrency", str(slots)])
     if args.spark_generation_slots:
+        command.extend(["--sglang-max-running-requests", str(args.spark_generation_slots)])
+    if cp == 2 and args.pg_reducer:
+        command.extend(["--custom-pg-loss-reducer-function-path", args.pg_reducer])
+    if args.spark_generation_slots or cp == 2:
         command.extend([
-            "--sglang-max-running-requests", str(args.spark_generation_slots),
             "--loss-type", "custom_loss", "--custom-loss-function-path", "diyrl.generation.hybrid_metrics.policy_loss",
         ])
     if args.resume_from:
@@ -387,6 +409,11 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
         "USE_VIRTUAL_REF": "1",
         "DIYRL_FIXED_BATCHES": str(args.fixed_batches or ""),
     }
+    if getattr(args, "context_parallel_size", 1) == 2:
+        environment.update(DIYRL_GDN=args.gdn, DIYRL_RESIDENT_TOKENS=str(args.resident_tokens_per_gpu),
+                           DIYRL_EVICTED_TOKENS=str(args.evicted_tokens_per_gpu),
+                           DIYRL_OPTIMIZER_EVICTION=args.optimizer_eviction,
+                           CHUNKED_LOGPROB_CHUNK_SIZE="128", USE_VIRTUAL_REF="0")
     if args.environment_root:
         environment.update(
             DIYRL_ENVIRONMENT_ROOT=str(args.environment_root),

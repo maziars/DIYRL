@@ -78,12 +78,13 @@ class SparkPublishingActor(PublishingActor):
         from diyrl.gb10.optimizer_swap import OptimizerSwap
         from .hybrid_metrics import install
 
-        if args.context_parallel_size != 1 or args.recompute_loss_function:
-            raise ValueError("Hybrid logprob metrics require unsharded response scores without loss recomputation")
+        if args.context_parallel_size not in (1, 2) or args.recompute_loss_function:
+            raise ValueError("Hybrid logprob metrics require CP=1 or static CP=2 without loss recomputation")
         install()
         start = super().init(args, *positional, **kwargs)
         rank = torch.distributed.get_rank()
-        self.phase_swap = OptimizerSwap(Path(os.environ["LOG_DIR"]) / "phase-swap" / f"rank-{rank}")
+        if not hasattr(self, "phase_swap"):
+            self.phase_swap = OptimizerSwap(Path(os.environ["LOG_DIR"]) / "phase-swap" / f"rank-{rank}")
         return start
 
     def phaseswap_evict_optimizer(self):
@@ -127,6 +128,9 @@ def validate_placement(args, spark_slots: int, disk_workers: bool) -> None:
 
 
 def train(args) -> None:
+    from diyrl.long_context.online import configure
+
+    configure(args)
     spark_slots = int(os.environ.get("DIYRL_SPARK_GENERATION_SLOTS", "0"))
     hybrid = spark_slots > 0
     disk_workers = uses_spark_disk_workers()
@@ -241,6 +245,9 @@ def train(args) -> None:
         actor, _ = create_training_models(args, placements, training_manager, actor_cls=actor_cls)
         if hybrid:
             actor = PhaseGroup(actor)
+            actor.defer_optimizer_reload = (
+                getattr(args, "diyrl_static_context", False) and args.diyrl_budgets.policy != "never"
+            )
         if args.num_rollout <= args.start_rollout_id:
             raise ValueError("The run must include an iteration after the initialized checkpoint")
         with worker_client(worker_origin or os.environ["DRESSAGE_PROXY_URL"], token_file) as http:

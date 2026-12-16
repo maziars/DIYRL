@@ -18,11 +18,15 @@ class LogprobGaps:
         self.values = defaultdict(list)
 
     def observe(self, batch, learner_scores):
-        for trajectory, metadata, mask, rollout, learner in zip(
+        for trajectory, metadata, mask, rollout, learner, offsets in zip(
             batch["rollout_ids"], batch["source_names"], batch["loss_masks"],
-            batch["rollout_log_probs"], learner_scores, strict=True,
+            batch["rollout_log_probs"], learner_scores,
+            batch.get("response_offsets", [None] * len(learner_scores)), strict=True,
         ):
             mask = mask.detach().cpu().numpy().astype(bool)
+            if offsets is not None:
+                offsets = offsets.detach().cpu().numpy()
+                mask = mask[offsets]
             if metadata is None:
                 if mask.any():
                     raise ValueError("A trainable hybrid sample is missing generation provenance")
@@ -38,7 +42,10 @@ class LogprobGaps:
                 raise ValueError("Hybrid logprob telemetry received an unaligned learner score")
             matched = 0
             for start, stop, backend, lag in trace["spans"]:
-                values = delta[start:stop][mask[start:stop]]
+                if offsets is None:
+                    values = delta[start:stop][mask[start:stop]]
+                else:
+                    values = delta[mask & (offsets >= start) & (offsets < stop)]
                 matched += len(values)
                 if len(values):
                     self.values[(trajectory, backend, lag)].append(values)
@@ -64,7 +71,10 @@ def policy_loss(args, batch, logits, sum_of_sample_mean):
 
     token = _batch.set(batch)
     try:
-        return policy_loss_function(args, batch, logits, sum_of_sample_mean)
+        result = policy_loss_function(args, batch, logits, sum_of_sample_mean)
+        if notify := batch.get("diyrl_notify"):
+            notify("backward")
+        return result
     finally:
         _batch.reset(token)
 
@@ -86,8 +96,13 @@ def install():
 
     @wraps(native_scores)
     def with_gaps(*args, **kwargs):
-        output, scores = native_scores(*args, **kwargs)
         gaps, batch = _trace.get(), _batch.get()
+        if batch is not None and getattr(kwargs.get("args"), "diyrl_static_context", False):
+            from diyrl.long_context.loss import score
+
+            output, scores = None, score(batch, args[0], entropy=True)
+        else:
+            output, scores = native_scores(*args, **kwargs)
         if gaps is not None and batch is not None:
             gaps.observe(batch, scores["log_probs"])
         return output, scores

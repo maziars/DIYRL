@@ -1,0 +1,154 @@
+"""Standalone, single-stage Megatron trainer for prepared updates."""
+
+import os
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+from diyrl.gb10 import chunked_logprob
+from diyrl.gb10.optimizer_swap import OptimizerSwap
+from diyrl.generation import hybrid_metrics
+from diyrl.profiles import QWEN35_4B, slime_model_arguments
+
+from .data import prepare
+from .options import model_args
+from .packing import Budgets
+from .step import train_step
+
+
+def initialize(
+    hf, release, output, *, updates, resume=None, gdn="heads", lr=1e-6, reducer=None, memory_gib=94
+):
+    from slime.backends.megatron_utils import model
+    from slime.backends.megatron_utils.arguments import (
+        megatron_parse_args,
+        validate_args,
+    )
+    from slime.backends.megatron_utils.initialize import init
+    from slime.utils.arguments import get_slime_extra_args_provider
+    from slime.utils.distributed_utils import init_gloo_group
+
+    world = int(os.environ["WORLD_SIZE"])
+    if world not in (1, 2) or updates <= 0 or not 0 < memory_gib or not lr > 0:
+        raise ValueError("Expected one or two ranks and positive updates, memory and learning rate")
+    device = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(device)
+    total = torch.cuda.get_device_properties(device).total_memory
+    torch.cuda.set_per_process_memory_fraction(min(1, memory_gib * 2**30 / total), device)
+    dist.init_process_group("nccl", device_id=torch.device("cuda", device), timeout=timedelta(minutes=30))
+    init_gloo_group()
+    root = Path(__file__).resolve().parents[2] / "upstream/slime"
+    flags = model_args(slime_model_arguments(root, QWEN35_4B))
+    flags += """--actor-num-gpus-per-node 1 --num-gpus-per-node 1 --micro-batch-size 1
+        --global-batch-size 1 --seq-length 262144 --max-tokens-per-gpu 131072
+        --log-probs-max-tokens-per-gpu 131072 --attention-backend flash --attention-dropout 0
+        --hidden-dropout 0 --attention-softmax-in-fp32 --recompute-granularity full
+        --recompute-method uniform --recompute-num-layers 1 --rollout-batch-size 1
+        --rollout-temperature 1 --rollout-top-p 1 --log-probs-chunk-size 128
+        --seed 1234 --accumulate-allreduce-grads-in-fp32 --advantage-estimator grpo
+        --entropy-coef 0 --kl-coef 0 --kl-loss-coef 0 --eps-clip 0.2 --eps-clip-high 0.28
+        --loss-type custom_loss --custom-loss-function-path diyrl.long_context.loss.sft
+        --custom-megatron-init-path diyrl.gb10.streaming_save.configure
+        --use-rollout-logprobs --lr-decay-style constant --save-interval 1""".split()
+    flags += [
+        "--hf-checkpoint",
+        str(hf),
+        "--load",
+        str(resume or release),
+        "--save",
+        str(Path(output) / "train"),
+        "--actor-num-nodes",
+        str(world),
+        "--context-parallel-size",
+        str(world),
+        "--train-iters",
+        str(updates),
+        "--num-rollout",
+        str(updates),
+        "--lr",
+        str(lr),
+    ]
+    if resume is None:
+        flags += ["--no-load-optim", "--no-load-rng", "--finetune"]
+    else:
+        if not (Path(resume) / "latest_checkpointed_iteration.txt").is_file():
+            raise ValueError("Resume requires a completed Megatron checkpoint tree")
+        flags += ["--use-checkpoint-opt-param-scheduler"]
+    original = sys.argv
+    try:
+        sys.argv = [original[0], *flags]
+        args = megatron_parse_args(get_slime_extra_args_provider())
+    finally:
+        sys.argv = original
+    args.rank = dist.get_rank()
+    validate_args(args)
+    args.use_rollout_entropy = False
+    args.diyrl_gdn = gdn
+    args.diyrl_static_context = True
+    args.custom_pg_loss_reducer_function_path = reducer
+    if args.ref_load or args.kl_coef or args.kl_loss_coef or args.use_kl_loss:
+        raise ValueError("Static training requires reference-free objectives")
+    init(args)
+    hybrid_metrics.install()
+    models, optimizer, scheduler, iteration = model.initialize_model_and_optimizer(args)
+    chunked_logprob._install_passthrough(models)
+    if resume is not None and iteration != int(
+        (Path(resume) / "latest_checkpointed_iteration.txt").read_text()
+    ):
+        raise RuntimeError("The restored iteration does not match the checkpoint tracker")
+    return Trainer(args, models, optimizer, scheduler, iteration, output)
+
+
+class Trainer:
+    def __init__(self, args, models, optimizer, scheduler, iteration, output):
+        self.args, self.models, self.optimizer, self.scheduler = args, models, optimizer, scheduler
+        self.iteration = iteration
+        self.swap = OptimizerSwap(Path(output) / "phase-swap" / f"rank-{args.rank}")
+        self.healthy = True
+
+    def update(self, rows, objective, budgets=Budgets(), *, notify=lambda *_a, **_k: None):
+        from slime.backends.megatron_utils.data import get_data_iterator
+
+        if not self.healthy:
+            raise RuntimeError("Previous update failed. Resume from a completed checkpoint.")
+        fields, size = prepare(rows, objective, budgets)
+        self.args.custom_loss_function_path = (
+            "diyrl.long_context.loss.sft"
+            if objective == "sft"
+            else "diyrl.generation.hybrid_metrics.policy_loss"
+        )
+        self.healthy = False
+        self.models[0].train()
+        metrics, grad_norm = train_step(
+            self.args,
+            self.iteration,
+            0,
+            get_data_iterator(fields),
+            self.models,
+            self.optimizer,
+            self.scheduler,
+            len(fields["micro_batch_indices"]),
+            size,
+            swap=self.swap,
+            budgets=budgets,
+            notify=notify,
+        )
+        self.healthy = True
+        self.iteration += 1
+        return dict(
+            iteration=self.iteration,
+            grad_norm=float(grad_norm),
+            metrics=metrics,
+            packs=fields["micro_batch_indices"],
+            padded_lengths=fields["total_lengths"],
+        )
+
+    def save(self):
+        from slime.backends.megatron_utils.model import save
+
+        if not self.healthy or not self.swap.resident:
+            raise RuntimeError("Cannot checkpoint incomplete optimizer state")
+        save(self.iteration, self.models, self.optimizer, self.scheduler)

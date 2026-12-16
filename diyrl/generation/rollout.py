@@ -168,5 +168,11 @@ def convert_leased(args, samples):
 
 def _convert(args, samples):
     if uses_compact_alfworld(os.environ.get("DIYRL_MODEL")):
-        return filter_for_training(convert_samples_to_train_data, args, samples)
-    return convert_samples_to_train_data(args, samples)
+        data = filter_for_training(convert_samples_to_train_data, args, samples)
+    else:
+        data = convert_samples_to_train_data(args, samples)
+    if getattr(args, "diyrl_static_context", False):
+        from diyrl.long_context.online import align
+
+        return align(args, data)
+    return data

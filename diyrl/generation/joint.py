@@ -71,8 +71,11 @@ class JointPhaseSwap:
         self.release(rollout_id, record)
         self._restore_optimizer(actor, rollout_id, record)
 
-    def _restore_optimizer(self, actor, rollout_id, record):
+    def _restore_optimizer(self, actor, rollout_id, record, *, terminal=False):
         started = monotonic()
+        if not terminal and getattr(actor, "defer_optimizer_reload", False) is True:
+            record("spark_optimizer_reload_deferred", started, rollout_id)
+            return
         ranks = actor.phaseswap_reload()
         if len(ranks) != len(self.sparks.origins):
             raise RuntimeError("Every configured Spark learner rank must acknowledge optimizer restore")
@@ -236,6 +239,6 @@ class JointPhaseSwap:
                     released = self._release_sparks()
             if completed_actor is not None and released is not None:
                 record("spark_process_release", started, rollout_id, workers=released, terminal=True)
-                self._restore_optimizer(completed_actor, rollout_id, record)
+                self._restore_optimizer(completed_actor, rollout_id, record, terminal=True)
         finally:
             self.routing.close()

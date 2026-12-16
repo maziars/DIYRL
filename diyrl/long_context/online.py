@@ -1,0 +1,86 @@
+"""Static CP integration at Dressage's converter and Slime's single-update boundary."""
+
+import logging
+import os
+from contextlib import contextmanager
+from functools import partial
+
+from .packing import Budgets, padded
+
+logger = logging.getLogger(__name__)
+
+
+def configure(args):
+    if args.context_parallel_size != 2:
+        return
+    if not (
+        args.use_rollout_logprobs
+        and args.use_dynamic_batch_size
+        and args.loss_type == "custom_loss"
+        and args.custom_loss_function_path == "diyrl.generation.hybrid_metrics.policy_loss"
+        and not (
+            args.kl_coef
+            or args.use_kl_loss
+            or args.kl_loss_coef
+            or args.entropy_coef
+            or args.get_mismatch_metrics
+            or args.use_tis
+            or args.use_opsm
+            or args.recompute_loss_function
+        )
+    ):
+        raise ValueError("CP=2 needs reference-free GRPO, behavior scores and the static-context loss")
+    args.diyrl_static_context = True
+    args.diyrl_gdn = os.environ["DIYRL_GDN"]
+    args.diyrl_budgets = Budgets(
+        int(os.environ["DIYRL_RESIDENT_TOKENS"]),
+        int(os.environ["DIYRL_EVICTED_TOKENS"]),
+        os.environ["DIYRL_OPTIMIZER_EVICTION"],
+    )
+    if args.diyrl_budgets.pack_limit != args.max_tokens_per_gpu:
+        raise ValueError("Inconsistent Slime and DIYRL token budgets")
+
+
+def align(args, data):
+    """Pad after compact filtering and reward normalization, before Slime computes its DP schedule."""
+    lengths = list(map(len, data["tokens"]))
+    args.diyrl_budgets.plan(lengths, data["rollout_ids"], args.global_batch_size)
+    if "rollout_log_probs" not in data or data.get("multimodal_train_inputs"):
+        raise ValueError("Static-context rollouts need text tokens and aligned behavior scores")
+    result = dict(data)
+    for key in ("tokens", "response_lengths", "loss_masks", "rollout_log_probs"):
+        result[key] = []
+    for tokens, response, mask, old in zip(
+        data["tokens"], data["response_lengths"], data["loss_masks"], data["rollout_log_probs"], strict=True
+    ):
+        if not (0 <= response < len(tokens) and response == len(mask) == len(old)):
+            raise ValueError("Misaligned rollout scores or loss mask")
+        pad = padded(len(tokens)) - len(tokens)
+        result["tokens"].append([*tokens, *([0] * pad)])
+        result["response_lengths"].append(response + pad)
+        result["loss_masks"].append([*mask, *([0] * pad)])
+        result["rollout_log_probs"].append(
+            [*(p if m else 0.0 for p, m in zip(old, mask, strict=True)), *([0.0] * pad)]
+        )
+    logger.info("CP update: positions=%s padding=%s", sum(lengths), sum(padded(n) - n for n in lengths))
+    return result
+
+
+@contextmanager
+def training_window(actor):
+    from slime.backends.megatron_utils import model
+
+    from .step import train_step
+
+    def log(event, **stats):
+        if event in ("forward", "evict", "reload"):
+            logger.info("CP %s %s", event, stats)
+
+    original = model.train_one_step
+    model.train_one_step = partial(
+        train_step, native=original, swap=actor.phase_swap, budgets=actor.args.diyrl_budgets, notify=log
+    )
+    try:
+        yield
+    finally:
+        model.train_one_step = original
