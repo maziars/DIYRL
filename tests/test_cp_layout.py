@@ -15,6 +15,23 @@ def _peer(rank, init):
     dist.init_process_group("gloo", init_method=init, rank=rank, world_size=2)
     try:
         group = dist.group.WORLD
+        from diyrl.long_context.step import validated
+
+        # Both ranks must fail together on different input digests, or on
+        # one rank rejecting an invalid payload before collective training.
+        for fail in (False, True):
+
+            def build():
+                if rank == 1 and fail:
+                    raise ValueError("invalid sample")
+                return "unused", f"digest-{rank}"
+
+            try:
+                validated(build, group)
+            except RuntimeError as exc:
+                assert "disagree" in str(exc)
+            else:
+                raise AssertionError("Ranks accepted incompatible updates")
         lengths = (8, 20, 4)
         timeline = torch.arange(32 * 8, dtype=torch.float32).view(32, 8)
         x = zigzag(timeline, lengths, rank).requires_grad_()
@@ -22,7 +39,9 @@ def _peer(rank, init):
         torch.testing.assert_close(y, timeline.chunk(2, dim=1)[rank])
         torch.testing.assert_close(tokens(y, lengths, group), x)
         (y.square().sum() * (rank + 1)).backward()
-        torch.testing.assert_close(x.grad, torch.cat([p * 2 * (i + 1) for i, p in enumerate(x.chunk(2, 1))], 1))
+        torch.testing.assert_close(
+            x.grad, torch.cat([p * 2 * (i + 1) for i, p in enumerate(x.chunk(2, 1))], 1)
+        )
         for boundary in (2, 6):
             x.grad = None
             full = chronological(Gather.apply(x, group), lengths)

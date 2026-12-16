@@ -13,6 +13,14 @@ from diyrl.generation.protocol import manifest_digest
 
 
 class AsyncDiskPhasesTest(unittest.TestCase):
+    def test_training_can_reuse_spill_but_terminal_close_must_reload(self):
+        self.actor.defer_optimizer_reload = True
+        record = Mock()
+        self.joint._restore_optimizer(self.actor, 1, record)
+        self.actor.phaseswap_reload.assert_not_called()
+        self.joint._restore_optimizer(self.actor, 2, record, terminal=True)
+        self.actor.phaseswap_reload.assert_called_once()
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

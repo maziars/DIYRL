@@ -128,6 +128,15 @@ class ScheduleTests(unittest.TestCase):
         )
         self.assertEqual([episodes[0][k] for k in ("mac_tokens", "dgx_tokens")], [4, 4])
 
+    def test_segment_ids_cannot_collide_with_implicit_ones(self):
+        self.set_rank(0)
+        base = dict(input_ids=[2, 3], labels=[-100, 3])
+        for ids in ((1, None), (True, 1), (False, "foo")):
+            with self.assertRaisesRegex(ValueError, "rollout_id"):
+                prepare([dict(base, rollout_id=i) for i in ids], "sft", Budgets(), device="cpu")
+        with self.assertRaisesRegex(ValueError, "rollout_id"):
+            prepare([dict(base, rollout_id=1), base], "sft", Budgets(), device="cpu")
+
     def test_empty_rank_and_distinct_sft_labels(self):
         self.set_rank(1)
         batch, _ = prepare(
@@ -169,3 +178,57 @@ class WindowTests(unittest.TestCase):
                 self.assertTrue(window.swap.resident)
                 with self.assertRaises(RuntimeError):
                     window.finish()
+
+
+class InputContract(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(sys, "path", [str(SLIME), str(SLIME.parent / "dressage"), *sys.path]))
+
+    async def test_dressage_preserves_an_oversized_singleton(self):
+        from dressage.rollout.artifacts.samples import write_sample_from_segment
+        from diyrl.environments import alfworld
+
+        n = 131073
+        segment = {"tokens": [4] * n, "full_logprobs": [-1.0] * n, "full_loss_mask": [0] * (n - 1) + [1]}
+
+        async def build(args, sample, params, evaluation=False):
+            return write_sample_from_segment(
+                sample,
+                args=args,
+                segment=segment,
+                all_segments=[segment],
+                session_id="test",
+                instance_id="one",
+                agent_response="",
+            )
+
+        args = SimpleNamespace(diyrl_static_context=True, max_tokens_per_gpu=65536, context_parallel_size=2)
+        with patch.object(alfworld, "_generate", build):
+            sample = await alfworld.generate(args, SimpleNamespace(metadata={}), {})
+        self.assertEqual(len(sample.tokens), n)
+        self.assertEqual(sample.loss_mask, [1])
+        self.assertNotIn("truncated", sample.metadata)
+        self.assertEqual(args.max_tokens_per_gpu, 65536)
+
+    def test_cp1_control_respects_the_local_limit(self):
+        limits = Budgets(256, 512)
+        self.assertEqual(limits.plan([168, 131], [1, 2], 2, 1), [[0], [1]])
+        self.assertEqual(limits.plan([168, 131], [1, 2], 2, 2), [[0, 1]])
+        self.assertTrue(limits.requires_eviction([258], 1))
+        with self.assertRaises(ValueError):
+            limits.plan([513], [2], 1, 1)
+
+    def test_cursor_rejects_modified_or_reordered_prefix(self):
+        from tempfile import TemporaryDirectory
+        from diyrl.long_context.program import program, save_cursor, verify
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            a, b = '{"objective":"sft","rows":[]}', '{"objective":"rl","rows":[]}'
+            path.write_text(a + "\n" + b + "\n")
+            digest, _ = next(program(path))
+            save_cursor(tmp, 1, digest)
+            self.assertEqual(verify(path, 1, tmp)[0], 2)
+            path.write_text(b + "\n" + a + "\n")
+            with self.assertRaisesRegex(ValueError, "prefix"):
+                verify(path, 1, tmp)
