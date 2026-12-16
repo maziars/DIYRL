@@ -21,6 +21,8 @@ The parent of the first downstream commit is fb42ae4. The complete delta through
 
 Dressage, Slime, SGLang, NVIDIA Megatron-LM, Transformer Engine, Apex and ISEEKYAN/mbridge come from their upstream projects. The HF converter uses mbridge. The old GB10 image also installed a third-party fork of Megatron Bridge. The supported raw HF exporter and torch_dist loader do not require it, so the native build omits that optional package. Existing images may still contain it. The separate SGLang serving patches and the three native compatibility edits in the trainer are versioned in DIYRL. The build script applies its patch only to an archive of the pinned gitlink.
 
+The CP=2 trainer checks the SHA-256 of FLA's `fused_norm_gate.py` and the two Triton launch choices in [gate_norm.py](../diyrl/long_context/gate_norm.py). The pin protects a small runtime override of the autotuners' candidate lists. On an FLA or Triton upgrade, repeat the one- and two-rank gated normalization and head-count controls before accepting a new hash.
+
 When changing a pin, review each changed interface before updating its source check. Run the CPU suite, inspect the Bake plan, replay the same fixed fixtures, and test real one- and two-Spark generation, swapping, checkpoint restore and HF publication. A source build needs a separate check from mounting new Python code over a previous image.
 
 ## Migration controls

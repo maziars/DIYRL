@@ -17,6 +17,7 @@ python3 -u experiments/static_context/verify_update.py > "$RUN_RANK_DIR/console.
 | Gather with summed adjoint | `{"gdn":"gather"}` | 2 |
 | One Spark with unmodified Slime attention | `{}` | 1 |
 | One Spark with PyTorch Flash SDPA, no head redistribution | `{"match_flash":true,"objectives":["sft"]}` | 1 |
+| One Spark, two groups of eight Flash heads with the CP=2 gated norm configuration | `{"match_flash_groups":true,"objectives":["rl"]}` | 1 |
 | Real masked row from `/input.jsonl` | `{"trajectory":29511,"objectives":["sft"]}` | 1 or 2 |
 | Two real masked rows with distinct padded sizes | `{"trajectory":[29511,29002],"objectives":["sft"]}` | 2 |
 | RL at the same initial weights using the previous row’s saved scores | `{"trajectory":[29511,29002],"objectives":["rl"],"frozen_scores":"/logs/realpack/update-1.pt"}` | 1 or 2 |
@@ -29,7 +30,7 @@ python3 -u experiments/static_context/verify_update.py > "$RUN_RANK_DIR/console.
 | Also perturb the entire first row | `{"isolate":true,"perturb":true,"objectives":["sft"]}` | 2 |
 | Resume from both baseline shards on NAS | `{"resume":"RUN_ID","objectives":["rl"]}` | 2 |
 
-For CP=1 set `WORLD_SIZE=1` and `RANK=0`. For resume, wait for the merged checkpoint. The probe looks in `$ARTIFACT_ROOT/projects/diyrl/runs/RUN_ID/checkpoints/diyrl/train`. On a different filesystem, use an absolute native checkpoint path for `resume`. The Python probe has its own fixed input sequence. Use the CLI's prefix cursor when consuming prepared JSONL.
+For CP=1 set `WORLD_SIZE=1` and `RANK=0`. The default control uses Transformer Engine. The `match_flash` probe uses PyTorch Flash SDPA with all 16 query heads. The `match_flash_groups` probe runs two eight-head calls on the same GPU and selects the same gated RMSNorm launch as CP=2. It keeps the entire chronology local and has no cross-rank communication. Both switches apply only to the disposable reference process. For resume, wait for the merged checkpoint. The probe looks in `$ARTIFACT_ROOT/projects/diyrl/runs/RUN_ID/checkpoints/diyrl/train`. On a different filesystem, use an absolute native checkpoint path for `resume`. The Python probe has its own fixed input sequence. Use the CLI's prefix cursor when consuming prepared JSONL.
 
 Use `"objectives":["rl"]` in both plans to compare the RL step from identical unmodified weights. Comparing the second step across two independently trained first steps mixes in differences caused by the first Adam update.
 
