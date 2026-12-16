@@ -173,3 +173,17 @@ The first remaining CP=1 difference appeared at the first full-attention core, i
 | Separate microbatches | 0.00000095 | 0.999745 | 5.410% | 4.985% | 9.38% |
 
 The repeat and split controls used identical launch choices in a disposable process. The final implementation scoped the choices to each update. Repeating the 58,513-token real-history RL case with the final implementation gave the same objective and every score as the original CP=2 test. Sampled gradient cosine was 0.999874 with 1.587% error. The fix removes one source of rank-dependent rounding. BF16 gradients and updates still vary across repetitions and layouts.
+
+### Capacity retest with fixed gated normalization
+
+Each row is a new full-parameter update with the scoped kernel guard. The phase definitions are the same as in [performance and memory](#performance-and-memory).
+
+| Padded positions and objective | Forward | Backward | Sync | Out / in | Step | Total | Peak allocated / reserved GiB | Free GiB | Positions/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 29,696 SFT, first use | 5.37 | 42.07 | 0.62 | — | 1.42 | 49.51 | 47.3 / 48.3 | 56.2 | 600 |
+| 29,696 SFT, warm | 3.23 | 10.73 | 0.59 | — | 0.74 | 15.29 | 53.5 / 57.5 | 46.9 | 1,942 |
+| 29,696 RL, first RL | 4.08 | 10.78 | 0.59 | — | 0.66 | 16.06 | 53.5 / 57.5 | 46.8 | 1,849 |
+| 262,144 SFT, first use | 67.84 | 287.53 | 0.60 | 21.45 / 33.84 | 0.75 | 412.85 | 69.9 / 92.5 | 11.0 | 635 |
+| 262,144 RL, warm | 52.37 | 253.32 | 0.67 | 20.61 / 35.19 | 0.66 | 363.43 | 69.9 / 92.2 | 10.7 | 721 |
+
+The warm full-window RL update took 0.6% longer than the original warm RL check. The warm short SFT update took 0.4% less time. Neither change establishes a speed difference from a single pair. No allocations retried during the retest. Both full-window runs used 239,744 real tokens, 22,400 masked positions and 7,843 active targets. The gradient norms were 8.8110 for SFT and 0.06950 for RL. The upper resident, dense RL and online checks above predate the final gated normalization guard.
