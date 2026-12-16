@@ -83,6 +83,29 @@ class HybridPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.call_args.args[0], "http://127.0.0.1:38000")
         self.assertFalse(app.call_args.kwargs["partial_rollout"])
 
+    async def test_uncertain_generation_logs_transport_type_and_closes_cohort_without_retry(self):
+        calls = []
+
+        def dispatch(request):
+            calls.append(request.url.path.rsplit("/", 1)[-1])
+            if calls[-1] == "generate":
+                raise httpx.RemoteProtocolError("peer disconnected", request=request)
+            return httpx.Response(409)
+
+        pool = HybridRouterClient(None, "test", cohort_origins={"spark": DISK_ORIGINS["spark"]},
+                                  transport=httpx.MockTransport(dispatch))
+        self.addAsyncCleanup(pool.close)
+        pool.open_cohort(Cohort(version=NEW, manifest_sha256="a"*64, workers={"spark": disk_worker("spark", NEW)}))
+        pool.register("episode", RolloutTarget(run=RUN, rollout_id=42, max_lag=0))
+        with self.assertLogs("diyrl.generation.hybrid_pool", "ERROR") as messages:
+            with self.assertRaises(httpx.RemoteProtocolError):
+                await pool.generate([3], {"max_new_tokens": 1}, routing_key="episode", request_id="turn")
+        self.assertIn("RemoteProtocolError", messages.output[0])
+        self.assertEqual(calls, ["generate", "abort_request"])
+        self.assertIsNone(pool.cohort)
+        self.assertTrue(pool.workers["spark"].failed)
+        await pool.drop("episode")
+
     async def test_cuda_only_sync_checks_versions_and_limits_on_each_transport(self):
         origins = {"a": "http://a.test", "b": "http://b.test"}
         exact = RolloutTarget(run=RUN, rollout_id=42, max_lag=0)

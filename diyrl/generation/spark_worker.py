@@ -377,7 +377,10 @@ def main():
         parser.error("Invalid worker cache budget or timeout")
     worker = SparkWorker(args.worker_id, CheckpointCache(args.checkpoint_cache), args.prefill_block,
                          args.slots, args.max_total_tokens, args.timeout, context_limit=args.context_limit)
-    uvicorn.run(create_app(worker, args.token_file.read_text().strip()), host=args.host, port=args.port)
+    # HTTPX keeps idle sockets for five seconds. Let the client retire them
+    # first so a new generation POST does not race the server's idle close.
+    uvicorn.run(create_app(worker, args.token_file.read_text().strip()), host=args.host, port=args.port,
+                timeout_keep_alive=30)
 
 
 if __name__ == "__main__":

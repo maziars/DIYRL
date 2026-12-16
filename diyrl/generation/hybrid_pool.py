@@ -429,9 +429,9 @@ class HybridRouterClient(GB10RouterClient):
             if worker is not None:
                 self._fault(worker, "native response did not contain aligned token metadata")
             raise
-        except (httpx.TransportError, asyncio.CancelledError):
+        except (httpx.TransportError, asyncio.CancelledError) as exc:
             if worker is not None:
-                self._fault(worker, "native request completion is uncertain")
+                self._fault(worker, f"native request completion is uncertain ({type(exc).__name__})")
                 with suppress(httpx.HTTPError):
                     await self._abort_native(routing_key, worker, request_id)
             raise
