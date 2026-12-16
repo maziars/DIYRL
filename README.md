@@ -63,6 +63,8 @@ The hybrid-attention Qwen3.5-4B uses the same placement choices with a guarded C
 
 Dressage supplies the agent loop, reward, and token-in/token-out bookkeeping. SGLang serves tokens on CUDA and Apple Silicon. Slime and Megatron run the learner. DIYRL routes generation, leases remote environments, verifies policy updates and saves the state needed to resume. [Changing a model, task, or reward](docs/customizing.md)
 
+For long trajectories on two Sparks, see [static context parallelism for Qwen3.5-4B](docs/long-context.md). It covers prepared full-parameter SFT, replayed RL updates and the opt-in ALFWorld learner.
+
 ## What has been measured
 
 Qwen3-4B-Instruct-2507 trained on ALFWorld for **134 optimizer updates** on two DGX Sparks using earlier trainer images. The Dressage fork trained the baseline through update 60. DIYRL resumed its optimizer checkpoint and trained the next 74 updates. Each update sampled eight trajectories for each of 16 prompts. A trajectory earns a reward of 1 when the agent completes the task.

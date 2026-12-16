@@ -11,6 +11,8 @@ Choose the inventory that matches your hardware. All four starters use BF16 Qwen
 
 In every starter, TextWorld environments run on the Spark hosting the rollout process. Without a Mac, the Sparks finish generating a batch, free generation memory, train on the batch and return to generation with updated weights. With a Mac generation endpoint, the Mac can start the next batch during training. If collection is still in progress when the Sparks finish training, they rejoin the Mac. If the batch is ready, the Sparks proceed directly to the next training step. Submit the recipe once on the Ray head. It prints the exact `diyrl.train` command by default. Add `--run` to execute it. [Measured hardware runs](../docs/qualification.md)
 
+For Qwen3.5-4B on two Sparks, `--context-parallel-size 2` distributes each trajectory over both GPUs. The [long-context guide](../docs/long-context.md) describes the reference-free objective, optimizer eviction and separate generation limits.
+
 ## Prepare the trainers
 
 Run the following block in Bash on each Spark host from its DIYRL checkout. Give every learner the same local trainer image. The example creates asset and result directories under your home directory. Set `HOST_ASSETS` or `HOST_RESULTS` to another absolute path before running the block to use a different SSD or a shared results directory. UID 1000 needs write access to both directories. [Build the trainer](../README.md#first-run) · [Verify the GPU runtime](../release/runtime/README.md#verify-the-installed-image)
