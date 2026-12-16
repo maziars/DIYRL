@@ -59,6 +59,8 @@ Mount one masked SFT row per line at `/input.jsonl`, with `input_ids` and `label
   {"mode":"rl","lengths":[29511]},
   {"mode":"sft","lengths":[97499,29002,29511],"budget":78208},
   {"mode":"rl","lengths":[97499,29002,29511],"budget":78208,"dense":true},
+  {"mode":"sft","lengths":[29511,239744],"masked_tail":22400,"tail_row":1,"tidy":true},
+  {"mode":"rl","lengths":[239744,29511],"masked_tail":22400,"tail_row":0,"tidy":true},
   {"mode":"sft","lengths":[239744],"masked_tail":22400,"tidy":true},
   {"mode":"rl","lengths":[239744],"masked_tail":22400,"tidy":true}
 ]}

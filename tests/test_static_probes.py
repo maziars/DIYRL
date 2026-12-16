@@ -24,3 +24,19 @@ class GradientControls(unittest.TestCase):
         a = {"coverage": torch.tensor([0, 1, 1])}
         with self.assertRaisesRegex(ValueError, "ownership"):
             compare(a, {"coverage": torch.tensor([1, 1, 0])}, "matched")
+
+
+class CapacityFixtures(unittest.TestCase):
+    def test_only_selected_row_gets_masked_positions(self):
+        from experiments.static_context.benchmark import example
+
+        rows = {n: {"input_ids": list(range(n)), "labels": [-100, *range(1, n)]} for n in (3, 5)}
+        case = {"mode": "sft", "lengths": [3, 5], "masked_tail": 4}
+        with self.assertRaisesRegex(ValueError, "tail_row"):
+            example(rows, case, 0)
+        case["tail_row"] = 1
+        self.assertEqual(example(rows, case, 0), rows[3])
+        self.assertEqual(example(rows, case, 1)["labels"], rows[5]["labels"] + [-100] * 4)
+        case.update(mode="rl", lengths=[5, 3], tail_row=0, dense=True)
+        self.assertEqual(example(rows, case, 0)["loss_mask"], [1, 0, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(len(example(rows, case, 1)["input_ids"]), 3)

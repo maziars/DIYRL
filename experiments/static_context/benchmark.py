@@ -33,9 +33,11 @@ def fixed_sum(lengths, responses, masks, per_token):
 def example(corpus, case, i):
     n = case["lengths"][i]
     sample = corpus[n]
-    extra = case.get("masked_tail", 0)
-    if extra and (extra < 0 or len(case["lengths"]) != 1):
-        raise ValueError("Add a nonnegative masked tail only to a singleton")
+    tail = case.get("masked_tail", 0)
+    target = case.get("tail_row", 0 if len(case["lengths"]) == 1 else None)
+    if tail and (tail < 0 or target not in range(len(case["lengths"]))):
+        raise ValueError("Use a nonnegative masked tail and select its zero-based tail_row in a pack")
+    extra = tail if i == target else 0
     ids = sample["input_ids"] + [0] * extra
     labels = sample["labels"] + [-100] * extra
     if case["mode"] == "sft":
