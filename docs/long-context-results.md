@@ -187,3 +187,19 @@ Each row is a new full-parameter update with the scoped kernel guard. The phase 
 | 262,144 RL, warm | 52.37 | 253.32 | 0.67 | 20.61 / 35.19 | 0.66 | 363.43 | 69.9 / 92.2 | 10.7 | 721 |
 
 The warm full-window RL update took 0.6% longer than the original warm RL check. The warm short SFT update took 0.4% less time. Neither change establishes a speed difference from a single pair. No allocations retried during the retest. Both full-window runs used 239,744 real tokens, 22,400 masked positions and 7,843 active targets. The gradient norms were 8.8110 for SFT and 0.06950 for RL. The upper resident, dense RL and online checks above predate the final gated normalization guard.
+
+### Initialized optimizer on real histories
+
+The final learner loaded the same native SFT checkpoint twice and took the next RL step over both real rows in one pack. It used the frozen pre-SFT token scores, opposite unit advantages and the fixed 262,144 denominator. The model had already taken one SFT step. Its mean absolute difference from those frozen scores was 0.03485 nats. This comparison holds the starting policy, masks and previous optimizer state fixed.
+
+Auto left Adam resident at 29,440 positions per GPU. Always wrote 23.50 GiB per rank, ran forward and backward without Adam, then restored and verified the shards. The slower eviction took 21.27 s and the slower reload took 33.90 s. Both executions agreed on every sampled starting master and BF16 weight, all 6,068 token scores and loss −0.0039706407. Norms were 0.228197 and 0.227822.
+
+| Forced versus resident | Cosine | Relative L2 |
+|---|---:|---:|
+| Reduced parameter gradient | 0.999918 | 1.294% |
+| First-layer input gradient | 0.999860 | 1.679% |
+| Change in FP32 masters | 0.999950 | 1.004% |
+| Adam first moment after update | 0.999993 | 0.380% |
+| Adam second moment after update | 0.999998 | 0.185% |
+
+The relative gradient difference is comparable to the frozen BF16 repeats on these histories. Parameter and state comparisons use the same sampled coordinates as the earlier checks. The reload checksum independently covers the entire spilled shard.
