@@ -148,3 +148,9 @@ The same 29,511 and 29,002-token histories used for SFT supplied 6,068 RL target
 | CP=1, matched Flash SDPA | 0 | 0.999891 | 1.482% | 1.759% | 7.57% |
 
 Loss equaled the independent masked objective of −0.00398635864 in every row. Three CP=2 executions gave gradient norms 0.121096, 0.121023 and 0.121157. The split execution gave 0.121084 and CP=1 gave 0.120964. Halving the per-rollout denominator to 131,072 gave loss −0.00797271729 and norm 0.242046. Compared with twice the original gradient, cosine was 0.999905 and relative error was 1.385%. The unsharded comparison is close to the repeat spread on these histories. The short random-ID stress case above shows why that result is workload-specific.
+
+## Standalone CLI and data cursor
+
+Two separate invocations of `python3 -m diyrl.long_context.train` exercised the [JSONL entry point](long-context.md#prepared-sft-and-rl-updates). We deliberately used a 14,848-position local budget with eviction disabled to force the 29,511 and 29,002-token rows into separate microbatches. The first invocation took an SFT step with loss 0.74022406 and gradient norm 15.20414. It saved both optimizer shards and the input cursor.
+
+The second invocation loaded the merged NAS checkpoint at iteration 1. It verified the consumed input prefix, skipped that SFT record and trained exactly once on the appended RL record. This test used synthetic scores of −1.5, opposite unit advantages and an external reducer with denominator 262,144 loaded through `--pg-reducer`. Both ranks reported loss 0.00368558 and gradient norm 0.064505. Both checkpoint copies completed and the shared tracker advanced to iteration 2. This checks the CLI and the external package boundary. The frozen-score experiment above isolates numerical equivalence.
