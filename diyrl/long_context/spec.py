@@ -59,8 +59,13 @@ class ContextGDN(qwen3_5.Attention):
         q = q.reshape(1, 2 * n, -1, gdn.head_k_dim).repeat_interleave(repeat, dim=2)
         k = k.reshape(1, 2 * n, -1, gdn.head_k_dim).repeat_interleave(repeat, dim=2)
         v = v.reshape(1, 2 * n, -1, gdn.head_v_dim)
-        beta = heads(gdn.in_proj_b(x).sigmoid(), lengths, group).unsqueeze(0)
-        g = -gdn.A_log.float().exp() * F.softplus(gdn.in_proj_a(x).float() + gdn.dt_bias)
+        # GB10's narrow BF16 GEMMs can change reduction order below 512
+        # rows. A few changed gate values compound through the recurrence.
+        # Pad only the two gate projections. Discard the extra rows before
+        # communicating or computing any gate, attention or recurrent state.
+        gate_input = F.pad(x, (0, 0, 0, 512 - n)) if n < 512 else x
+        beta = heads(gdn.in_proj_b(gate_input)[:n].sigmoid(), lengths, group).unsqueeze(0)
+        g = -gdn.A_log.float().exp() * F.softplus(gdn.in_proj_a(gate_input)[:n].float() + gdn.dt_bias)
         out, _ = gdn.chunk_gated_delta_rule(
             q,
             k,
