@@ -19,6 +19,7 @@ python3 -u experiments/static_context/verify_update.py > "$RUN_RANK_DIR/console.
 | One Spark with PyTorch Flash SDPA, no head redistribution | `{"match_flash":true,"objectives":["sft"]}` | 1 |
 | Real masked row from `/input.jsonl` | `{"trajectory":29511,"objectives":["sft"]}` | 1 or 2 |
 | Two real masked rows with distinct padded sizes | `{"trajectory":[29511,29002],"objectives":["sft"]}` | 2 |
+| RL at the same initial weights using the previous row’s saved scores | `{"trajectory":[29511,29002],"objectives":["rl"],"frozen_scores":"/logs/realpack/update-1.pt"}` | 1 or 2 |
 | Separate microbatches within the same update | `{"limits":{"resident":384,"policy":"never"}}` | 2 |
 | Only rank one owns targets | `{"one_shard":true}` | 2 |
 | No optimizer transfer | `{"limits":{"policy":"never"}}` | 2 |
@@ -31,6 +32,8 @@ python3 -u experiments/static_context/verify_update.py > "$RUN_RANK_DIR/console.
 For CP=1 set `WORLD_SIZE=1` and `RANK=0`. For resume, wait for the merged checkpoint. The probe looks in `$ARTIFACT_ROOT/projects/diyrl/runs/RUN_ID/checkpoints/diyrl/train`. On a different filesystem, use an absolute native checkpoint path for `resume`. The Python probe has its own fixed input sequence. Use the CLI's prefix cursor when consuming prepared JSONL.
 
 Use `"objectives":["rl"]` in both plans to compare the RL step from identical unmodified weights. Comparing the second step across two independently trained first steps mixes in differences caused by the first Adam update.
+
+For the real two-row RL control, first run the two-row SFT plan. Mount its rank-zero evidence file read-only at the indicated path. The scores come from the SFT forward before Adam. The control uses opposite unit advantages and requires every unmasked label to equal the corresponding input ID. These teacher-forced scores are a test fixture. They do not attest to what a sampler returned. To split these two rows, add `"limits":{"resident":14848,"policy":"never"}` on two ranks. To compare with one rank, add `"match_flash":true` to the original RL plan. For a scaling check, change only `"denominator":131072` and compare the two `update-1.pt` files with `--case half-denominator`.
 
 By default rank zero writes `update-1.pt` for SFT and `update-2.pt` for RL. Both ranks log an independent masked objective calculation in `checks.jsonl`. Compare like update numbers from separate runs.
 
