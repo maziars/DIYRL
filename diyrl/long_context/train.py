@@ -29,14 +29,15 @@ def arguments():
 def main():
     args = arguments()
     import torch.distributed as dist
+    from slime.utils.distributed_utils import get_gloo_group
 
+    from .program import program, save_cursor, verify
+    from .step import validated
     from .trainer import initialize
 
     limits = budgets(args)
     with args.updates.open() as source:
         total = sum(bool(line.strip()) for line in source)
-    if (args.output / "train/latest_checkpointed_iteration.txt").exists():
-        raise FileExistsError("Choose a fresh output directory for every invocation, including resume")
     actor = initialize(
         args.hf_checkpoint,
         args.megatron_checkpoint,
@@ -49,23 +50,29 @@ def main():
         memory_gib=args.memory_gib,
     )
     try:
-        if actor.iteration >= total:
-            raise ValueError("Supply the complete update file with at least one unconsumed update")
+        group = get_gloo_group()
+        total = validated(lambda: verify(args.updates, actor.iteration, args.resume_from), group)
 
         def report(event, **fields):
             print(json.dumps(dict(rank=dist.get_rank(), event=event, **fields)), flush=True)
 
         report("loaded", iteration=actor.iteration, world_size=dist.get_world_size())
-        with args.updates.open() as source:
-            for index, line in enumerate(filter(str.strip, source), 1):
-                if index <= actor.iteration:
-                    continue
-                item = json.loads(line)
-                result = actor.update(item["rows"], item["objective"], limits, notify=report)
-                report("update", **result)
-                if index % args.save_interval == 0 or index == total:
-                    actor.save()
-                    report("checkpoint", iteration=index)
+        for index, (digest, line) in enumerate(program(args.updates), 1):
+            if index <= actor.iteration:
+                continue
+            item = json.loads(line)
+            result = actor.update(item["rows"], item["objective"], limits, notify=report)
+            report("update", **result)
+            if index % args.save_interval == 0 or index == total:
+
+                def write_cursor():
+                    if dist.get_rank() == 0:
+                        save_cursor(args.output / "train", index, digest)
+                    return None, (index, digest)
+
+                validated(write_cursor, group)
+                actor.save()
+                report("checkpoint", iteration=index)
     finally:
         dist.destroy_process_group()
 

@@ -5,6 +5,7 @@ Adapted from dressage/recipes/alfworld/agent_whitebox.py at 3e3142f to await epi
 
 from __future__ import annotations
 
+from copy import copy
 from functools import lru_cache
 import os
 import uuid
@@ -210,4 +211,13 @@ class ALFWorldEpisodeAgent(WhiteboxAgent):
         return "".join(full_response_parts)
 
 
-generate = make_generate(ALFWorldEpisodeAgent)
+_generate = make_generate(ALFWorldEpisodeAgent)
+
+
+async def generate(args, sample, sampling_params, evaluation=False):
+    if getattr(args, "diyrl_static_context", False):
+        # Dressage normally trims a segment to the packing budget. A long
+        # singleton may instead spill Adam, or be rejected intact by align().
+        args = copy(args)
+        args.max_tokens_per_gpu = None
+    return await _generate(args, sample, sampling_params, evaluation=evaluation)

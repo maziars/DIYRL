@@ -56,6 +56,11 @@ class OptimizerSwap:
     def resident(self) -> bool:
         return self._state == "resident"
 
+    def abort(self):
+        """After a failed update, only a fresh process and native checkpoint are safe."""
+        self._state = "failed"
+        self._discard_failed_spill()
+
     def _discard_failed_spill(self):
         # A partially restored optimizer must never become resident again.
         # The native model checkpoint is the only recovery source.

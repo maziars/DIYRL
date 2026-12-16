@@ -8,16 +8,20 @@ import torch.nn.functional as F
 from .packing import padded
 
 
-def prepare(rows, objective, budgets, *, device="cuda"):
+def prepare(rows, objective, budgets, *, device="cuda", cp_size=2):
     """Convert a complete logical update. Never infer episode membership from a pack."""
     from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
     if objective not in {"sft", "rl"}:
         raise ValueError("Expected sft or rl")
+    if any("rollout_id" in row for row in rows) and not all(
+        type(row.get("rollout_id")) in (str, int) for row in rows
+    ):
+        raise ValueError("Supply an integer or string rollout_id for every row, or omit all IDs")
     ids = [r.get("rollout_id", i) for i, r in enumerate(rows)]
     lengths = [len(r["input_ids"]) for r in rows]
     size = len(set(ids))
-    packs = budgets.plan(lengths, ids, size)
+    packs = budgets.plan(lengths, ids, size, cp_size)
     fields = dict(
         tokens=[],
         loss_masks=[],

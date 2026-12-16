@@ -1,9 +1,12 @@
 """Static CP integration at Dressage's converter and Slime's single-update boundary."""
 
 import logging
+import math
 import os
 from contextlib import contextmanager
 from functools import partial
+
+from diyrl.gb10 import compat
 
 from .packing import Budgets, padded
 
@@ -55,6 +58,8 @@ def align(args, data):
     ):
         if not (0 <= response < len(tokens) and response == len(mask) == len(old)):
             raise ValueError("Misaligned rollout scores or loss mask")
+        if any(m not in (0, 1) or (m and not math.isfinite(p)) for p, m in zip(old, mask, strict=True)):
+            raise ValueError("Invalid rollout mask or nonfinite supervised behavior score")
         pad = padded(len(tokens)) - len(tokens)
         result["tokens"].append([*tokens, *([0] * pad)])
         result["response_lengths"].append(response + pad)
@@ -76,6 +81,8 @@ def training_window(actor):
         if event in ("forward", "evict", "reload"):
             logger.info("CP %s %s", event, stats)
 
+    compat.check(compat.MODEL, model)
+    compat.check(compat.LOSS)
     original = model.train_one_step
     model.train_one_step = partial(
         train_step, native=original, swap=actor.phase_swap, budgets=actor.args.diyrl_budgets, notify=log

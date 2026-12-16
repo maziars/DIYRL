@@ -100,7 +100,7 @@ def install():
         if batch is not None and getattr(kwargs.get("args"), "diyrl_static_context", False):
             from diyrl.long_context.loss import score
 
-            output, scores = None, score(batch, args[0], entropy=True)
+            output, scores = None, score(batch, args[0], entropy=True, chunk_size=kwargs["args"].log_probs_chunk_size)
         else:
             output, scores = native_scores(*args, **kwargs)
         if gaps is not None and batch is not None:

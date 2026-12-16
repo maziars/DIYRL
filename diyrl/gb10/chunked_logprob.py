@@ -102,6 +102,8 @@ class _ChunkedLinearLogprob(torch.autograd.Function):
 def chunked_linear_logprob(hidden, weight, targets, chunk_size=1024, matmul_fp32=False, with_entropy=False):
     """log_softmax(hidden @ weight.T)[targets] without materializing full [T, V].
     hidden [T, H], weight [V, H], targets [T]. Returns (logprob [T], entropy [T]|None)."""
+    if int(chunk_size) < 1:
+        raise ValueError("A positive output projection chunk size is required")
     return _ChunkedLinearLogprob.apply(hidden, weight, targets, int(chunk_size), bool(matmul_fp32), bool(with_entropy))
 
 
@@ -129,7 +131,7 @@ def _patch_loss_calc() -> None:
     L._chunked_logprob_patched = True
 
 
-def _install_passthrough(model) -> None:
+def _install_passthrough(model, *, required=False) -> None:
     from megatron.core.utils import unwrap_model
 
     for m in (model if isinstance(model, (list, tuple)) else [model]):
@@ -137,6 +139,8 @@ def _install_passthrough(model) -> None:
             continue  # only the policy; leave critic/reward models alone
         gpt = unwrap_model(m)
         ol = getattr(gpt, "output_layer", None)
+        if ol is None and required:
+            raise RuntimeError("Static context requires a replaceable Megatron output layer")
         if ol is None or getattr(ol, "_chunked_patched", False):
             continue
 

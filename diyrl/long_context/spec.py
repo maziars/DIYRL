@@ -1,8 +1,6 @@
 """Qwen3.5-4B text block spec. All parameters keep their upstream names and ownership."""
 
 from copy import deepcopy
-from hashlib import sha256
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -13,9 +11,9 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from slime_plugins.models import qwen3_5
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from .layout import Gather, chronological, heads, lengths_for, tokens, zigzag
+from diyrl.gb10 import compat
 
-_QWEN_SOURCE = "905c78ee17e70f979a23523a0d29cb60f4a55af909d673ab61b8909c6a324b9a"
+from .layout import Gather, chronological, heads, lengths_for, tokens, zigzag
 
 
 class ContextGDN(qwen3_5.Attention):
@@ -143,11 +141,10 @@ def get_spec(args, config, vp_stage=None):
         or args.attention_dropout
         or getattr(args, "diyrl_gdn", "heads") not in ("heads", "gather")
     ):
-        raise ValueError("Static CP requires the dense Qwen3.5-4B text model, TP=PP=DP=1, CP=2 and zero dropout")
-    if sha256(Path(qwen3_5.__file__).read_bytes()).hexdigest() != _QWEN_SOURCE:
-        raise RuntimeError(
-            "The pinned Slime Qwen3.5 specification changed. Review the GDN projections and FLA API."
+        raise ValueError(
+            "Static CP requires the dense Qwen3.5-4B text model, TP=PP=DP=1, CP=2 and zero dropout"
         )
+    compat.check(compat.QWEN, qwen3_5)
     block = qwen3_5.get_qwen3_5_spec(args, config, vp_stage)
     linear = 0
     for index, layer in enumerate(block.layer_specs):

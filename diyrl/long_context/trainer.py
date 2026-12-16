@@ -1,5 +1,7 @@
 """Standalone, single-stage Megatron trainer for prepared updates."""
 
+import hashlib
+import json
 import os
 import sys
 from datetime import timedelta
@@ -8,7 +10,9 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from diyrl.gb10 import chunked_logprob
+from diyrl.gb10 import chunked_logprob, compat
+from diyrl.gb10.checkpoint import preflight
+from diyrl.gb10.masters import materialize
 from diyrl.gb10.optimizer_swap import OptimizerSwap
 from diyrl.generation import hybrid_metrics
 from diyrl.profiles import QWEN35_4B, slime_model_arguments
@@ -16,7 +20,7 @@ from diyrl.profiles import QWEN35_4B, slime_model_arguments
 from .data import prepare
 from .options import model_args
 from .packing import Budgets
-from .step import train_step
+from .step import train_step, validated
 
 
 def initialize(
@@ -31,6 +35,8 @@ def initialize(
     from slime.utils.arguments import get_slime_extra_args_provider
     from slime.utils.distributed_utils import init_gloo_group
 
+    compat.check(compat.MODEL, model)
+    compat.check(compat.LOSS)
     world = int(os.environ["WORLD_SIZE"])
     if world not in (1, 2) or updates <= 0 or not 0 < memory_gib or not lr > 0:
         raise ValueError("Expected one or two ranks and positive updates, memory and learning rate")
@@ -39,7 +45,13 @@ def initialize(
     total = torch.cuda.get_device_properties(device).total_memory
     torch.cuda.set_per_process_memory_fraction(min(1, memory_gib * 2**30 / total), device)
     dist.init_process_group("nccl", device_id=torch.device("cuda", device), timeout=timedelta(minutes=30))
-    init_gloo_group()
+    group = init_gloo_group()
+
+    def check_inputs():
+        identity = preflight(resume or release, Path(output) / "train", resume=resume is not None)
+        return None, (identity, world, updates, gdn, lr, reducer)
+
+    validated(check_inputs, group)
     root = Path(__file__).resolve().parents[2] / "upstream/slime"
     flags = model_args(slime_model_arguments(root, QWEN35_4B))
     flags += """--actor-num-gpus-per-node 1 --num-gpus-per-node 1 --micro-batch-size 1
@@ -94,7 +106,9 @@ def initialize(
     init(args)
     hybrid_metrics.install()
     models, optimizer, scheduler, iteration = model.initialize_model_and_optimizer(args)
-    chunked_logprob._install_passthrough(models)
+    chunked_logprob._install_passthrough(models, required=True)
+    if resume is not None:
+        materialize(models, optimizer)
     if resume is not None and iteration != int(
         (Path(resume) / "latest_checkpointed_iteration.txt").read_text()
     ):
@@ -114,7 +128,16 @@ class Trainer:
 
         if not self.healthy:
             raise RuntimeError("Previous update failed. Resume from a completed checkpoint.")
-        fields, size = prepare(rows, objective, budgets)
+        from slime.utils.distributed_utils import get_gloo_group
+
+        def prepare_update():
+            result = prepare(rows, objective, budgets, cp_size=self.args.context_parallel_size)
+            # Include full, unsharded behavior scores and target masks. A
+            # schedule alone cannot detect two files with equal row lengths.
+            payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=lambda v: v.tolist())
+            return result, (self.iteration, objective, budgets, hashlib.sha256(payload.encode()).hexdigest())
+
+        fields, size = validated(prepare_update, get_gloo_group())
         self.args.custom_loss_function_path = (
             "diyrl.long_context.loss.sft"
             if objective == "sft"

@@ -31,9 +31,11 @@ class Budgets:
         # Prefer another resident microbatch to an extra SSD round trip.
         return self.evicted if self.policy == "always" else self.resident
 
-    def requires_eviction(self, lengths):
+    def requires_eviction(self, lengths, cp_size=2):
+        if cp_size not in (1, 2):
+            raise ValueError("Expected a CP=1 control or a static CP=2 run")
         sizes = [padded(n) for n in lengths]
-        local = sum(sizes) // 2
+        local = sum(sizes) // cp_size
         limit = self.resident if self.policy == "never" else self.evicted
         if not sizes or local > limit:
             raise ValueError(
@@ -41,20 +43,20 @@ class Budgets:
             )
         return self.policy == "always" or local > self.resident
 
-    def plan(self, lengths, rollout_ids, update_size):
+    def plan(self, lengths, rollout_ids, update_size, cp_size=2):
         from slime.utils.dp_schedule import build_dp_schedule
 
         if len(lengths) != len(rollout_ids) or not lengths or len(set(rollout_ids)) != update_size:
             raise ValueError("Expected exactly one complete logical update, with one rollout ID per row")
         for length in lengths:
-            self.requires_eviction([length])
+            self.requires_eviction([length], cp_size)
         args = SimpleNamespace(
             use_dynamic_batch_size=True,
             max_tokens_per_gpu=self.pack_limit,
             balance_data=False,
             balance_by_flops=False,
         )
-        topology = dict(dp_size=1, cp_size=2, vpp_size=1, microbatch_group_size_per_vp_stage=1)
+        topology = dict(dp_size=1, cp_size=cp_size, vpp_size=1, microbatch_group_size_per_vp_stage=1)
         parts, indices, _, sizes = build_dp_schedule(
             args,
             topology,
@@ -68,5 +70,5 @@ class Budgets:
         ):
             raise RuntimeError("Incompatible Slime schedule changed update membership")
         for pack in packs:
-            self.requires_eviction([lengths[i] for i in pack])
+            self.requires_eviction([lengths[i] for i in pack], cp_size)
         return packs

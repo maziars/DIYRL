@@ -56,8 +56,13 @@ class PublishingActor(SparkActor):
         self.next_rollout = super().init(args, *positional, **kwargs)
         return self.next_rollout
 
+    def _require_resident(self):
+        if hasattr(self, "phase_swap") and not self.phase_swap.resident:
+            raise RuntimeError("Cannot publish or checkpoint with missing optimizer state")
+
     @torch.no_grad()
     def update_weights(self):
+        self._require_resident()
         path = Path(os.environ["LOG_DIR"]) / "policies" / f"rollout-{self.next_rollout - 1}"
         self._switch_model("actor")
         export_args = copy(self.args)
@@ -68,6 +73,7 @@ class PublishingActor(SparkActor):
         return path if torch.distributed.get_rank() == 0 else None
 
     def save_model(self, rollout_id, force_sync=False):
+        self._require_resident()
         if self.args.actor_num_nodes > 1:
             clear_memory(clear_host_memory=True)
         return super().save_model(rollout_id, force_sync=force_sync)
@@ -98,6 +104,7 @@ class SparkPublishingActor(PublishingActor):
         return None
 
     def update_weights(self):
+        self._require_resident()
         SparkActor.update_weights(self)
         return super().update_weights()
 

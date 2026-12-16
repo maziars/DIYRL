@@ -331,7 +331,7 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         "--expert-tensor-parallel-size", "1", "--recompute-granularity", "full",
         "--recompute-method", "uniform", "--recompute-num-layers", "1",
         "--use-dynamic-batch-size", "--max-tokens-per-gpu", str(limit),
-        "--log-probs-chunk-size", "1024",
+        "--log-probs-chunk-size", "128" if cp == 2 else "1024",
         "--attention-dropout", "0.0", "--hidden-dropout", "0.0",
         "--attention-softmax-in-fp32", "--attention-backend", "flash",
         *(["--use-kl-loss", "--kl-loss-coef", "0.001", "--kl-loss-type", "low_var_kl"] if cp == 1
@@ -410,6 +410,9 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
         "DIYRL_FIXED_BATCHES": str(args.fixed_batches or ""),
     }
     if getattr(args, "context_parallel_size", 1) == 2:
+        for key in ("NCCL_IB_DISABLE", "NCCL_IB_HCA"):
+            if key in os.environ:
+                environment[key] = os.environ[key]
         environment.update(DIYRL_GDN=args.gdn, DIYRL_RESIDENT_TOKENS=str(args.resident_tokens_per_gpu),
                            DIYRL_EVICTED_TOKENS=str(args.evicted_tokens_per_gpu),
                            DIYRL_OPTIMIZER_EVICTION=args.optimizer_eviction,

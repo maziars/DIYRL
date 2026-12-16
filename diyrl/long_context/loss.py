@@ -5,7 +5,7 @@ import torch
 from diyrl.gb10 import chunked_logprob as head
 
 
-def score(batch, hidden, *, entropy=False):
+def score(batch, hidden, *, entropy=False, chunk_size=128):
     from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
     masks, targets, offsets = [], [], []
@@ -34,7 +34,7 @@ def score(batch, hidden, *, entropy=False):
         raise RuntimeError("CP target ownership disagrees with the shifted Slime mask")
     # Even an empty local selection must retain a backward edge for collectives.
     values, ent = head.chunked_linear_logprob(
-        hidden[0].index_select(0, positions), weight, labels, head._chunk_size(), head._matmul_fp32(), entropy
+        hidden[0].index_select(0, positions), weight, labels, chunk_size, head._matmul_fp32(), entropy
     )
 
     def responses(x):
@@ -47,7 +47,7 @@ def score(batch, hidden, *, entropy=False):
 
 
 def sft(args, batch, logits, sum_of_sample_mean):
-    scores = score(batch, logits)
+    scores = score(batch, logits, chunk_size=args.log_probs_chunk_size)
     # Slime's outer reduction divides by logical rollout count. Cancel it
     # once and use the true supervised token count over the entire update.
     loss = -torch.cat(scores["log_probs"]).sum() * batch["token_scale"]

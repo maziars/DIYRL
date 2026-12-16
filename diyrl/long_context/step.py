@@ -2,6 +2,7 @@
 
 import math
 
+import torch
 import torch.distributed as dist
 
 
@@ -10,6 +11,17 @@ def _agree(value, group):
     dist.all_gather_object(reports, value, group=group)
     if any(r != reports[0] for r in reports[1:]):
         raise RuntimeError(f"CP ranks disagree on update or optimizer transfer: {reports}")
+
+
+def validated(build, group):
+    """All ranks either accept the same preflight result or leave before any GPU collective."""
+    try:
+        value, fingerprint = build()
+    except Exception as error:
+        _agree(("failed", type(error).__name__, str(error)), group)
+        raise
+    _agree(("ready", fingerprint), group)
+    return value
 
 
 class Window:
@@ -38,6 +50,8 @@ class Window:
         if self.finished:
             raise RuntimeError("Gradient finalization ran twice")
         if self.swap.evicted:
+            # Release cached activation blocks before restoring the Adam shards.
+            torch.cuda.empty_cache()
             self._transfer("reload")
         if not self.swap.resident:
             raise RuntimeError("Cannot step with an unavailable optimizer")
@@ -108,11 +122,36 @@ def train_step(
         lengths = [rows["total_lengths"][i] for i in pack]
         if any(n % 256 for n in lengths):
             raise ValueError("Unaligned input bypassed the static context packer")
-        plans.append((budgets.requires_eviction(lengths), sum(lengths) // args.context_parallel_size))
+        plans.append(
+            (
+                budgets.requires_eviction(lengths, args.context_parallel_size),
+                sum(lengths) // args.context_parallel_size,
+            )
+        )
     if len(packs) != num_microbatches or not packs:
         raise ValueError("Incomplete optimizer schedule")
     group = get_gloo_group()
-    _agree((packs, plans, step_global_batch_size, swap.resident, swap.evicted), group)
+    signature = [
+        (i, rows["rollout_ids"][i], rows["total_lengths"][i], rows["response_lengths"][i])
+        for pack in packs
+        for i in pack
+    ]
+    _agree(
+        (
+            rollout_id,
+            step_id,
+            signature,
+            plans,
+            budgets,
+            step_global_batch_size,
+            args.custom_loss_function_path,
+            args.custom_pg_loss_reducer_function_path,
+            args.diyrl_gdn,
+            swap.resident,
+            swap.evicted,
+        ),
+        group,
+    )
     window = Window(swap, optimizer, group, notify)
     if budgets.policy == "never" and swap.evicted:
         window._transfer("reload")
@@ -148,6 +187,9 @@ def train_step(
             step_global_batch_size,
             microbatch_pbar,
         )
+    except BaseException:
+        swap.abort()
+        raise
     finally:
         config.finalize_model_grads_func = original
     if not window.finished or not math.isfinite(float(result[1])):
