@@ -52,22 +52,34 @@ def capture_step(actor, rollout_id):
     _fingerprint(actor, rollout_id, *steps[0])
 
 
+def representative_names(names):
+    """Match the previous first-per-category fingerprint, including fused TE layers."""
+    layers = sorted({int(m[1]) for name in names if (m := re.search(r"\.layers\.(\d+)\.", name))})
+    mid = f".layers.{layers[len(layers) // 2]}." if layers else None
+    categories = [("word_embeddings",), ("final_layernorm",), ("output_layer",)]
+    if mid:
+        categories += [(mid, "mlp", "linear_fc1"), (mid, "attention", "linear_proj")]
+    result = set()
+    for terms in categories:
+        for name in names:
+            if name.endswith("weight") and all(term in name for term in terms):
+                result.add(name)
+                break
+    return result
+
+
 @torch.no_grad()
 def _fingerprint(actor, step, losses, grad_norm):
     from megatron.core import mpu
 
     actor.restore_masters()
     params = [(name, p) for chunk in actor.model for name, p in chunk.named_parameters()]
-    layers = sorted({int(m[1]) for name, _ in params if (m := re.search(r"\.layers\.(\d+)\.", name))})
-    mid = f".layers.{layers[len(layers) // 2]}." if layers else None
+    selected = representative_names([name for name, _ in params])
     representatives = {}
     total = torch.zeros((), device="cuda", dtype=torch.float64)
     for name, p in params:
         total += p.float().square().sum(dtype=torch.float64)
-        if name.endswith("weight") and (
-            any(key in name for key in ("word_embeddings", "final_layernorm", "output_layer"))
-            or (mid and mid in name and ("mlp.linear_fc1" in name or "attention.linear_proj" in name))
-        ):
+        if name in selected:
             raw = p.contiguous().view(torch.uint8).cpu().numpy()
             representatives[name] = {"sha1": hashlib.sha1(raw).hexdigest()}
     rank = torch.distributed.get_rank()

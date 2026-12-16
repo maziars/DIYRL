@@ -120,10 +120,18 @@ def main():
 
     import torch
     from megatron.training import arguments
+    import megatron.core
+    from diyrl.gb10 import compat
+
+    if megatron.core.__version__ != "0.16.0rc0":
+        parser.exit(1, f"Unexpected Megatron Core {megatron.core.__version__}\n")
+    for relative in compat.SOURCE:
+        compat.check(relative)
 
     for name in ("ray", "sglang.srt.server_args", "flash_attn_2_cuda", "transformer_engine.pytorch",
                  "transformers", "textworld", "alfworld", "diyrl.train",
-                 "dressage.proxy.tito", "slime.utils.arguments"):
+                 "dressage.proxy.tito", "slime.utils.arguments", "mbridge", "diyrl.gb10.actor",
+                 "diyrl.long_context.spec"):
         importlib.import_module(name)
     report = {"packages": actual, "megatron_training": arguments.__file__,
               "image_profile": "gb10-rc4" if has_source_bundle else "gb10-rc3"}

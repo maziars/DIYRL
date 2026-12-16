@@ -2,30 +2,28 @@
 
 import logging
 import os
-from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 from slime.backends.megatron_utils import actor as upstream
 
+from . import compat
+from .masters import materialize
 from .virtual_ref import ActorBackup
 
 logger = logging.getLogger(__name__)
-_ACTOR_SHA256 = "a405229c56cb7dc5eb6870fe089ef7986c5111ebd0a4e7d10d8bebbd0f951de1"
 
 
 class SparkActor(upstream.MegatronTrainRayActor):
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
         # The pinned actor constructs its backuper inline, before loading the
         # reference. Scope the factory to that call in this single-actor worker.
-        path = Path(upstream.__file__).resolve()
-        expected = Path(__file__).resolve().parents[2] / "upstream/slime/slime/backends/megatron_utils/actor.py"
-        if path != expected or sha256(path.read_bytes()).hexdigest() != _ACTOR_SHA256:
-            raise RuntimeError(f"Unsupported Slime actor at {path}. Check the gitlink and backup factory API.")
+        compat.check(compat.ACTOR, upstream)
+        compat.check("slime/utils/tensor_backper.py")
         if role != "actor" or args.offload_train or args.keep_old_actor or with_opd_teacher:
             raise ValueError("DIYRL requires a resident actor with no teacher or old-actor copy")
-        logger.info("Using pinned Slime actor %s at %s", _ACTOR_SHA256, path)
+        logger.info("Using pinned Slime actor %s at %s", compat.SOURCE[compat.ACTOR], upstream.__file__)
 
         def create(source_getter, single_tag):
             if single_tag is not None:
@@ -48,7 +46,7 @@ class SparkActor(upstream.MegatronTrainRayActor):
             from diyrl.generation.hybrid_metrics import install
 
             install()
-            _install_passthrough(self.model)
+            _install_passthrough(self.model, required=True)
             self.phase_swap = OptimizerSwap(Path(os.environ["LOG_DIR"]) / "phase-swap" / f"rank-{args.rank}")
         self.restore_masters()
         self._active_model_tag = "actor"
@@ -60,11 +58,7 @@ class SparkActor(upstream.MegatronTrainRayActor):
         swap = getattr(self, "phase_swap", None)
         if swap is not None and not swap.resident:
             raise RuntimeError("Cannot read evicted or failed optimizer masters")
-        for part in getattr(self.optimizer, "chained_optimizers", None) or (self.optimizer,):
-            part._copy_main_params_to_model_params()
-        for chunk in self.model:
-            chunk.start_param_sync(force_sync=True)
-        torch.cuda.synchronize()
+        materialize(self.model, self.optimizer)
 
     def _switch_model(self, target_tag):
         if self._active_model_tag != target_tag:
