@@ -22,3 +22,17 @@ The parent of the first downstream commit is fb42ae4. The complete delta through
 Dressage, Slime, SGLang, NVIDIA Megatron-LM, Transformer Engine, Apex and ISEEKYAN/mbridge come from their upstream projects. The HF converter uses mbridge. The old GB10 image also installed a third-party fork of Megatron Bridge. The supported raw HF exporter and torch_dist loader do not require it, so the native build omits that optional package. Existing images may still contain it. The separate SGLang serving patches and the three native compatibility edits in the trainer are versioned in DIYRL. The build script applies its patch only to an archive of the pinned gitlink.
 
 When changing a pin, review each changed interface before updating its source check. Run the CPU suite, inspect the Bake plan, replay the same fixed fixtures, and test real one- and two-Spark generation, swapping, checkpoint restore and HF publication. A source build needs a separate check from mounting new Python code over a previous image.
+
+## Migration controls
+
+The baseline was the public checkout at `aa18b5c` with its original Slime gitlink. The candidate used the upstream gitlink and the DIYRL adapter. Both ran the existing GB10 rc3 image, Qwen3.5-0.8B and the same preconverted fixed batches for two updates. A second pair used the same on-disk compilation cache. The comparison streamed every one of the 752,393,024 BF16 values in 320 exported HF tensors after each update. Identical inputs do not produce byte-identical exports across repeats.
+
+| Pair | Update 1 weight relative L2 | Update 2 weight relative L2 | Update 2 absolute gradient norm difference, relative |
+|---|---:|---:|---:|
+| Fork versus fork | 1.916e−6 | 4.604e−6 | 0.0173% |
+| Fork versus upstream, same cache | 4.287e−7 | 3.318e−6 | 0.0137% |
+| Upstream versus upstream | 4.478e−7 | 3.377e−6 | 0.1685% |
+
+The same-cache pair had identical first loss (−0.3691132963). The second losses were 0.2638924718 and 0.2638924420. Maximum absolute weight difference was 3.815e−6 after each step. Migration drift was within these BF16 repeat controls. The measured fixed inputs exercise a smaller qualification model. The [4B context tests](long-context-results.md) use separate controls for the new training path.
+
+The mounted runtime check verified all reviewed Slime file hashes and the installed compiled packages. The packed 256-wide BF16 attention forward and backward passed on GB10 with the optional Megatron Bridge import blocked. The candidate repeat also ran with the legacy Bridge package directory hidden. The Bake plan resolves the original Megatron revision on Linux ARM64. A cold rebuild from the new archive remains a separate release check.
