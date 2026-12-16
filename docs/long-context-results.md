@@ -83,3 +83,47 @@ The two-update sync check used two prompts × two samples, up to four environmen
 | 2 | 102.03 s | 20.41 s | 4.47 s | 44.05 s | 6.26 s |
 
 The run recorded both rollout batches, exported policies 0 through 2 and saved the native training checkpoint at iteration 2. All short episodes had zero reward and both group-centered gradients were zero. This demonstrates the lifecycle including publication and telemetry. Use the nonzero prepared objectives to verify training math. No Studio or sustained learning experiment was included.
+
+## Performance and memory
+
+**Suggested starting budgets for both objectives** are 65,536 resident and 131,072 evicted positions per GPU with automatic eviction. These numbers include per-trajectory alignment. Keep 78,208 as an opt-in resident limit for dedicated trainers. The 156,416-position pack fit with initialized Adam, but both ranks had to retry an allocation and one host reached 10.3 GiB available. Different allocator histories and concurrent services can consume that margin.
+
+Times below are seconds. Forward includes loss computation. Backward includes activation recomputation. Sync is the final gradient reduction. Out / in shows NVMe eviction and verified restore. Step includes clipping, Adam and final metrics. Total also includes input checks, allocator cleanup, instrumentation and rank waits. Each time and memory peak uses the larger rank value. Free shows the lower Linux MemAvailable in GiB sampled every 0.5 s. Rates count globally padded positions once per update divided by the longer rank duration. Each row is one measured update. Maxima of individual phases need not add to the total.
+
+### Resident Adam
+
+| Padded positions and objective | Forward | Backward | Sync | Out / in | Step | Total | Peak allocated / reserved GiB | Free GiB | Positions/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 29,696 SFT | 3.25 | 10.77 | 0.59 | — | 0.74 | 15.35 | 53.5 / 57.5 | 45.7 | 1,934 |
+| 29,696 RL | 3.25 | 10.75 | 0.59 | — | 0.66 | 15.21 | 53.5 / 57.5 | 45.8 | 1,952 |
+| 61,440 SFT | 6.94 | 25.04 | 0.59 | — | 0.74 | 33.37 | 59.0 / 65.7 | 38.3 | 1,841 |
+| 61,440 RL | 7.92 | 25.20 | 0.59 | — | 0.66 | 34.32 | 59.0 / 65.7 | 38.4 | 1,790 |
+| 125,440 SFT | 14.92 | 55.02 | 0.59 | — | 0.74 | 71.30 | 69.9 / 89.0 | 15.0 | 1,759 |
+| 125,440 RL | 14.89 | 55.28 | 0.59 | — | 0.66 | 71.45 | 69.9 / 89.0 | 15.0 | 1,756 |
+| 156,416 SFT | 18.77 | 73.86 | 0.59 | — | 0.74 | 93.85 | 75.3 / 89.8 | 13.3 | 1,667 |
+| 156,416 RL | 19.15 | 74.06 | 0.60 | — | 0.66 | 94.26 | 75.3 / 89.8 | 13.3 | 1,660 |
+| 156,416 RL, dense | 20.95 | 75.86 | 0.60 | — | 0.77 | 98.31 | 75.3 / 87.8 | 15.9 | 1,591 |
+| 156,416 SFT, split | 23.80 | 82.42 | 0.59 | — | 0.74 | 107.46 | 70.2 / 89.8 | 13.1 | 1,456 |
+| 156,416 RL, split | 19.25 | 73.15 | 0.59 | — | 0.66 | 93.47 | 70.2 / 89.8 | 13.3 | 1,673 |
+
+Rows of 29,511 and 61,231 real tokens had 4,079 and 1,434 active targets. The 74,430 + 50,803 pack had 4,114. The 97,499 + 29,002 + 29,511 pack had 9,245. The dense RL variant used 39,004 synthetic targets. The split cases ran the same three rows as two resident microbatches in a single update at the default limit. The first split SFT pass took 107.46 s, including first use of that pack geometry. With the same split, RL took 93.47 s versus 94.26 s unsplit. Peak allocation fell by 5.1 GiB and neither split triggered a transfer. Reserved memory includes cached blocks from the preceding larger pack.
+
+The first 29,511-token SFT update took 64.44 s including Adam initialization. First-use SFT times for the other three shapes were 68.78, 106.96 and 132.90 s before their warm repeats. The 29,511-token first RL took 16.09 s. The larger RL timings follow SFT on the same geometry. Shape-specific setup, including kernel compilation, can dominate short runs. These are first uses in a loaded process with a persistent kernel cache. Container startup and model loading are excluded.
+
+### NVMe eviction
+
+| Padded positions and objective | Forward | Backward | Sync | Out / in | Step | Total | Peak allocated / reserved GiB | Free GiB | Positions/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 239,872 SFT, first use | 63.35 | 236.48 | 0.59 | 21.31 / 33.73 | 0.74 | 356.83 | 66.1 / 84.0 | 19.4 | 672 |
+| 239,872 RL | 46.57 | 210.69 | 0.60 | 21.46 / 34.59 | 0.66 | 315.11 | 66.1 / 84.0 | 19.8 | 761 |
+| 29,696 then 262,144 SFT | 72.47 | 285.11 | 0.59 | 21.13 / 33.21 | 0.74 | 413.93 | 69.9 / 92.4 | 11.2 | 705 |
+| 262,144 then 29,696 RL | 55.56 | 264.18 | 0.59 | 20.96 / 34.01 | 0.66 | 376.56 | 69.9 / 92.1 | 10.8 | 775 |
+| 262,144 SFT, warm | 52.16 | 253.10 | 0.59 | 20.39 / 34.72 | 0.74 | 362.46 | 69.9 / 92.1 | 10.8 | 723 |
+| 262,144 RL, warm | 52.32 | 252.52 | 0.60 | 20.77 / 33.83 | 0.66 | 361.42 | 69.9 / 92.1 | 10.8 | 725 |
+| 262,144 RL, dense, first use | 74.57 | 296.20 | 0.59 | 20.85 / 35.62 | 0.74 | 428.94 | 69.9 / 92.4 | 11.0 | 611 |
+
+The longest real row had 239,744 tokens and 7,843 targets. Its aligned length was 239,872. To exercise the full native window we extended the same row by 22,400 masked positions. Dense RL supervised every fourth response position among the real tokens, for 59,936 targets. No test trained on 262,144 real or fully supervised tokens.
+
+Each update in this table started with initialized Adam, released unused allocator blocks before timing and evicted **once**. Each rank wrote and verified 23.50 GiB. In the short-first case the optimizer was resident for 14,848 local positions and out for 131,072. In the reverse order it stayed out for both microbatches. The first full-window SFT forward and backward together took about 343.5 s for the long microbatch alone. The warm singleton took 305.3 s. The warm SSD round trip took 55.1 s for SFT and 54.6 s for RL. The 239,872-position run and the mixed-order tests had no allocator retries. The host swap-out counters advanced by 48 and 173 pages across the two mixed-order cases and stayed flat during both warm singleton updates.
+
+The mixed and regular full-window probes checked sampled accumulated FP32 gradients before and after transfer, and compared sampled BF16 weight hashes across ranks after Adam. The denser RL run used the production learner and verified the active-token telemetry count. Its objective is synthetic. These checks establish training capacity under the stated conditions. Serving has separate context and memory limits.
