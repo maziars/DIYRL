@@ -249,7 +249,7 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         else "dressage.recipes.alfworld.agent_whitebox.generate"
     )
     managed = args.generation_worker or args.spark_generation_slots
-    trainer = ["-m", "diyrl.generation.trainer"] if managed else [str(SLIME / "train.py")]
+    trainer = ["-m", "diyrl.generation.trainer"] if managed else ["-m", "diyrl.gb10.driver"]
     if args.spark_generation_slots and not args.spark_disk_workers:
         placement = ["--rollout-num-gpus", str(args.trainer_nodes), "--colocate", "--offload-rollout"]
     elif managed:
@@ -276,6 +276,11 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         else "diyrl.environments.dataset.ResumedALFWorldDataSource" if args.resume_prompt_sha256
         else "dressage.rollout.data_source.DressageDataSource"
     )
+    rollout_log = "dressage.rollout.log_rollout.log_rollout_data"
+    if args.fixed_batches:
+        collector = "diyrl.gb10.replay.generate"
+        converter = "diyrl.gb10.replay.convert"
+        rollout_log = "diyrl.gb10.replay.skip_log"
     command = [
         sys.executable, *trainer, *model_args,
         "--actor-num-nodes", str(args.trainer_nodes), "--actor-num-gpus-per-node", "1",
@@ -292,7 +297,7 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         "--data-source-path", source,
         "--custom-reward-post-process-path", "dressage.training.reward_post_process.reward_post_process",
         "--custom-convert-samples-to-train-data-path", converter,
-        "--custom-rollout-log-function-path", "dressage.rollout.log_rollout.log_rollout_data",
+        "--custom-rollout-log-function-path", rollout_log,
         "--prompt-data", str(args.prompt_data), "--input-key", "prompt",
         "--label-key", "label", "--metadata-key", "metadata", "--rollout-shuffle",
         "--num-rollout", str(args.last_iteration + 1), "--rollout-batch-size", str(args.prompts_per_update),
@@ -380,16 +385,8 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
         "CHUNKED_LOGPROB_CHUNK_SIZE": "1024",
         "CHUNKED_LOGPROB_FP32_MATMUL": "0",
         "USE_VIRTUAL_REF": "1",
-        "USE_RESUME_WEIGHT_FIX": "1",
-        "PHASE_SWAP_TRAINER": "0",
-        "DP_EQUIV_MOCK_DIR": "",
-        "DP_EQUIV_STEP_DUMP": "",
+        "DIYRL_FIXED_BATCHES": str(args.fixed_batches or ""),
     }
-    if args.fixed_batches:
-        environment.update(
-            DP_EQUIV_MOCK_DIR=str(args.fixed_batches),
-            DP_EQUIV_STEP_DUMP=str(args.output / "fingerprints/rank{rank}_step{step}.pt"),
-        )
     if args.environment_root:
         environment.update(
             DIYRL_ENVIRONMENT_ROOT=str(args.environment_root),

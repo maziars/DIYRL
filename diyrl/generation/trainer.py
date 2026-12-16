@@ -13,7 +13,7 @@ from uuid import uuid4
 import ray
 import torch
 from dressage.rollout.data_source import DressageDataSource
-from slime.backends.megatron_utils.actor import MegatronTrainRayActor
+from diyrl.gb10.actor import SparkActor
 from slime.backends.megatron_utils.hf_checkpoint_saver import save_hf_model_to_path
 from slime.ray.placement_group import create_placement_groups, create_training_models
 from slime.utils.arguments import parse_args
@@ -33,7 +33,25 @@ from .wandb_metrics import GenerationWandB, primary_run_outcome
 logger = logging.getLogger(__name__)
 
 
-class PublishingActor(MegatronTrainRayActor):
+class PhaseGroup:
+    """Expose only DIYRL's two phase operations in addition to the upstream group."""
+
+    def __init__(self, group):
+        self.group = group
+        if not getattr(group, "_actor_handlers", None):
+            raise RuntimeError("Expected a populated Slime RayTrainGroup for phase swap")
+
+    def __getattr__(self, name):
+        return getattr(self.group, name)
+
+    def phaseswap_evict(self):
+        return ray.get([a.phaseswap_evict_optimizer.remote() for a in self.group._actor_handlers])
+
+    def phaseswap_reload(self):
+        return ray.get([a.phaseswap_reload_optimizer.remote() for a in self.group._actor_handlers])
+
+
+class PublishingActor(SparkActor):
     def init(self, args, *positional, **kwargs):
         self.next_rollout = super().init(args, *positional, **kwargs)
         return self.next_rollout
@@ -79,7 +97,7 @@ class SparkPublishingActor(PublishingActor):
         return None
 
     def update_weights(self):
-        MegatronTrainRayActor.update_weights(self)
+        SparkActor.update_weights(self)
         return super().update_weights()
 
     def train(self, rollout_id, rollout_data_ref, external_data=None):
@@ -221,6 +239,8 @@ def train(args) -> None:
             training_manager = sparks.controller
             actor_cls = SparkPublishingActor
         actor, _ = create_training_models(args, placements, training_manager, actor_cls=actor_cls)
+        if hybrid:
+            actor = PhaseGroup(actor)
         if args.num_rollout <= args.start_rollout_id:
             raise ValueError("The run must include an iteration after the initialized checkpoint")
         with worker_client(worker_origin or os.environ["DRESSAGE_PROXY_URL"], token_file) as http:

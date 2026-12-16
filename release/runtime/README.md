@@ -30,16 +30,15 @@ docker image save "$TRAINER_IMAGE" | ssh "$SECOND_SPARK" docker image load
 
 ### Native source inputs
 
-The public Slime gitlink contains the base image digest, Megatron-LM revision and native build order. DIYRL applies its native patch before the Docker build and verifies the expected installed GB10 source files before applying its application patch.
+The Slime gitlink pins the base image digest and native build order. Bake passes the qualified NVIDIA Megatron-LM revision through the upstream build argument. The raw HF exporter does not use the optional Megatron Bridge fork, which is omitted. The converter uses the independent mbridge package. DIYRL applies its native patch before the Docker build and verifies the expected installed GB10 source files before applying its application patch.
 
 | Input | Revision |
 |---|---|
 | [Dressage](https://github.com/Accio-Lab/Dressage/tree/3e3142fe8ea07e4504c3b20a936a4c201a3de44c) | `3e3142fe8ea07e4504c3b20a936a4c201a3de44c` |
-| [Slime GB10 Dockerfile](https://github.com/maziars/slime/blob/832e501fceea78ae5476be2d598b42491f639d51/docker/Dockerfile.gb10) | `832e501fceea78ae5476be2d598b42491f639d51` |
+| [Slime GB10 Dockerfile](https://github.com/THUDM/slime/blob/fb42ae456fac8166afb604f13b30d22bb3c75053/docker/Dockerfile.gb10) | `fb42ae456fac8166afb604f13b30d22bb3c75053` |
 | NVIDIA vLLM 26.03 base | `sha256:13e327dad79e6e417f6687fec2ba76b0386d597082ec0ee003c1e964ec6ad0e7` |
 | [Megatron-LM](https://github.com/NVIDIA/Megatron-LM/tree/1dcf0dafa884ad52ffb243625717a3471643e087) | `1dcf0dafa884ad52ffb243625717a3471643e087` |
 | [Transformer Engine](https://github.com/NVIDIA/TransformerEngine/tree/769ed778341a32c8c593fda391700c0a80f65f1f) | `769ed778341a32c8c593fda391700c0a80f65f1f` |
-| [Megatron Bridge](https://github.com/fzyzcjy/Megatron-Bridge/tree/35b4ebfc486fb15dcc0273ceea804c3606be948a) | `35b4ebfc486fb15dcc0273ceea804c3606be948a` |
 
 ## Verify the installed image
 

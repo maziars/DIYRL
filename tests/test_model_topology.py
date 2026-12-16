@@ -182,7 +182,6 @@ class ModelTopologyTests(unittest.TestCase):
                    "DIYRL_SPARK_DISK_WORKERS": json.dumps(self.workers)}
             with (self.subTest(adapter=adapter, slots=slots), patch.dict(os.environ, env),
                   patch("diyrl.gb10.cuda_phaseswap.install_launcher") as hook,
-                  patch("diyrl.gb10.chunked_logprob.install"), patch("diyrl.gb10.virtual_ref.install"),
-                  patch("diyrl.gb10.resume_weight_fix.install")):
+                  patch("diyrl.gb10.chunked_logprob.install")):
                 install()
                 self.assertEqual(hook.called, expect)

@@ -3,4 +3,4 @@
 	url = https://github.com/Accio-Lab/Dressage.git
 [submodule "slime"]
 	path = upstream/slime
-	url = https://github.com/maziars/slime.git
+	url = https://github.com/THUDM/slime.git

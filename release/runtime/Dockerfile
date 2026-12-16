@@ -1,4 +1,4 @@
-ARG SLIME_IMAGE=diyrl-slime-gb10:832e501f
+ARG SLIME_IMAGE=diyrl-slime-gb10:fb42ae45
 FROM ${SLIME_IMAGE}
 
 ARG DIYRL_SOURCE_URL=https://github.com/maziars/DIYRL
@@ -47,10 +47,6 @@ OUTPUTS
 kernel_build=/root/src/sglang/sgl-kernel/CMakeLists.txt
 echo "570c76d3ee0a2d44628d1b4f77364f673023cbe094dabcc1ca229f398015d63f  $kernel_build" | sha256sum -c -
 sed -i '1i# Modified by the Slime GB10 build to compile SGLang kernels for DGX Spark.' "$kernel_build"
-
-slime_build=/root/slime/docker/Dockerfile.gb10
-grep -Fxq 'ARG MEGATRON_COMMIT=1dcf0dafa884ad52ffb243625717a3471643e087' "$slime_build"
-sed -i '1i# Modified by the maziars Slime fork to select the Megatron-LM revision for DGX Spark.' "$slime_build"
 
 for megatron in /root/src/Megatron-LM /opt/diyrl-megatron; do
     rotary="$megatron/megatron/core/models/common/embeddings/rotary_pos_embedding.py"

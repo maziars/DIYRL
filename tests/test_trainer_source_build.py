@@ -49,5 +49,5 @@ class TrainerSourceBuildTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             targets = self.plan("build-native.sh", temp)
         self.assertEqual(set(targets), {"native"})
-        self.assertEqual(targets["native"]["tags"], ["diyrl-slime-gb10:832e501f"])
+        self.assertEqual(targets["native"]["tags"], ["diyrl-slime-gb10:fb42ae45"])
         self.assertEqual(targets["native"]["output"], [{"type": "docker"}])

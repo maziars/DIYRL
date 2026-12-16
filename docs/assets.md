@@ -6,7 +6,7 @@ Run this command from the recursively cloned DIYRL checkout inside the Spark tra
 python3 -m diyrl.prepare_assets --assets /assets --model qwen3.5-0.8B
 ```
 
-The command downloads public HF weights and tokenizer files from an immutable revision, converts the initial weights with the pinned Slime model arguments, and prepares Dressage's ALFWorld prompts and TextWorld games. The 0.8B model needs 1.77 GB for its HF files, about 1.51 GB for the converted text weights and about 2.12 GB for ALFWorld. Allow additional space for training outputs. [Slime converter](https://github.com/maziars/slime/blob/832e501fceea78ae5476be2d598b42491f639d51/tools/convert_hf_to_torch_dist.py) · [Dressage prompt preparer](https://github.com/Accio-Lab/Dressage/blob/3e3142fe8ea07e4504c3b20a936a4c201a3de44c/examples/data/alfworld/prepare_alfworld.py)
+The command downloads public HF weights and tokenizer files from an immutable revision, converts the initial weights with the pinned Slime model arguments, and prepares Dressage's ALFWorld prompts and TextWorld games. The 0.8B model needs 1.77 GB for its HF files, about 1.51 GB for the converted text weights and about 2.12 GB for ALFWorld. Allow additional space for training outputs. [Slime converter](https://github.com/THUDM/slime/blob/fb42ae456fac8166afb604f13b30d22bb3c75053/tools/convert_hf_to_torch_dist.py) · [Dressage prompt preparer](https://github.com/Accio-Lab/Dressage/blob/3e3142fe8ea07e4504c3b20a936a4c201a3de44c/examples/data/alfworld/prepare_alfworld.py)
 
 | `--model` | Pinned HF snapshot | HF download |
 |---|---|---:|

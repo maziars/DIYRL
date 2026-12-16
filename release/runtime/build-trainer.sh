@@ -21,7 +21,7 @@ esac
 runtime_dir=$(cd "$(dirname "$0")" && pwd)
 cd "$runtime_dir"
 checkout=$(git rev-parse --show-toplevel)
-slime_revision=832e501fceea78ae5476be2d598b42491f639d51
+slime_revision=fb42ae456fac8166afb604f13b30d22bb3c75053
 test "$(git rev-parse HEAD:upstream/slime)" = "$slime_revision"
 if ! git -C "$checkout/upstream/slime" cat-file -e "$slime_revision^{commit}" 2>/dev/null; then
     echo "Initialize Slime with git submodule update --init upstream/slime." >&2

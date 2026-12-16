@@ -53,13 +53,12 @@ index 0389659..d67f0b3 100644
  
  # =============================================================================
  # apex (NVIDIA fused optimizers / norms)
-@@ -181,22 +184,22 @@ RUN if [ "${INSTALL_FLASHQLA}" = "1" ]; then \
+@@ -181,22 +184,21 @@ RUN if [ "${INSTALL_FLASHQLA}" = "1" ]; then \
      fi
  
  RUN pip install --no-deps --no-build-isolation \
 -        "git+https://github.com/fzyzcjy/Megatron-Bridge.git@dev_rl" \
 -        "nvidia-modelopt>=0.37.0"
-+        "git+https://github.com/fzyzcjy/Megatron-Bridge.git@35b4ebfc486fb15dcc0273ceea804c3606be948a" \
 +        "nvidia-modelopt==0.45.0"
  
  # antlr4-python3-runtime must be pinned to 4.9.3 — omegaconf's bundled grammar
@@ -81,83 +80,3 @@ index 0389659..d67f0b3 100644
  
  # =============================================================================
  # slime itself
-diff --git a/slime/backends/megatron_utils/actor.py b/slime/backends/megatron_utils/actor.py
-index 88f756f..a82be3d 100644
---- a/slime/backends/megatron_utils/actor.py
-+++ b/slime/backends/megatron_utils/actor.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- import logging
- import os
- from argparse import Namespace
-diff --git a/slime/backends/megatron_utils/arguments.py b/slime/backends/megatron_utils/arguments.py
-index e7fa909..93c2b9d 100644
---- a/slime/backends/megatron_utils/arguments.py
-+++ b/slime/backends/megatron_utils/arguments.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- import ast
- import logging
- 
-diff --git a/slime/backends/megatron_utils/loss.py b/slime/backends/megatron_utils/loss.py
-index b145b64..288255b 100644
---- a/slime/backends/megatron_utils/loss.py
-+++ b/slime/backends/megatron_utils/loss.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- from argparse import Namespace
- from collections.abc import Callable, Iterator
- from typing import Any
-diff --git a/slime/ray/actor_group.py b/slime/ray/actor_group.py
-index acd18c8..eb368bb 100644
---- a/slime/ray/actor_group.py
-+++ b/slime/ray/actor_group.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- import os
- import shutil
- import time
-diff --git a/slime/ray/placement_group.py b/slime/ray/placement_group.py
-index 008ec4c..c0a6e2c 100644
---- a/slime/ray/placement_group.py
-+++ b/slime/ray/placement_group.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- import copy
- import logging
- import socket
-diff --git a/slime/ray/rollout.py b/slime/ray/rollout.py
-index f1f33d3..69ac159 100644
---- a/slime/ray/rollout.py
-+++ b/slime/ray/rollout.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- import dataclasses
- import itertools
- import logging
-diff --git a/slime/utils/memory_utils.py b/slime/utils/memory_utils.py
-index 83b0eb1..17cba8c 100644
---- a/slime/utils/memory_utils.py
-+++ b/slime/utils/memory_utils.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- import gc
- import logging
- 
-diff --git a/slime/utils/tensor_backper.py b/slime/utils/tensor_backper.py
-index 29ec03e..60494b6 100644
---- a/slime/utils/tensor_backper.py
-+++ b/slime/utils/tensor_backper.py
-@@ -1,3 +1,4 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- from abc import ABC, abstractmethod
- from collections import defaultdict
- from collections.abc import Callable, Iterable
-diff --git a/train.py b/train.py
-index 00fbc6c..8956b2b 100644
---- a/train.py
-+++ b/train.py
-@@ -1,2 +1,3 @@
-+# Modified by the maziars Slime fork for DGX Spark training.
- import os
- import ray

@@ -4,6 +4,7 @@ variable "DIYRL_SOURCE_URL" {
 
 target "native" {
   dockerfile = "docker/Dockerfile.gb10"
+  args = { MEGATRON_COMMIT = "1dcf0dafa884ad52ffb243625717a3471643e087" }
   platforms  = ["linux/arm64"]
 }
 
