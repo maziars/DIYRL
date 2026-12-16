@@ -4,6 +4,8 @@
 
 Two GB10s with 128 GB of shared system memory each, one process per Spark, a direct QSFP link, RDMA and rank-local NVMe. The learner used BF16 weights, FP32 accumulated gradients, distributed Adam, one recomputed layer per checkpoint, TP=PP=DP=1 and CP=2. The PyTorch allocator ceiling was 94 GiB per process. The installed ARM64 image was the existing rc3 trainer. All Python code under test came from the mounted checkout and the [pinned submodules](upstream.md). No new CUDA build was used.
 
+We first measured head sharding, packing, transfer and lifecycle behavior. A subsequent short-input investigation identified a rank-dependent FLA kernel choice. The [final kernel controls](#controlling-gated-normalization-and-flash-launches) below distinguish the retests from those original measurements.
+
 The [hardware checks](../experiments/static_context/README.md) have three different scopes.
 
 * The isolated attention and frozen model tests measure one backward pass on unchanged weights. They exclude Adam and generation.
@@ -79,7 +81,7 @@ The GB10 adapter now extends only those two matrix inputs to at least 512 rows. 
 | RL split, before | 0.041095 | 0.780491 | 67.20% |
 | RL split, after | 0.00000191 | 0.999887 | 2.31% |
 
-This fixture remains more sensitive to rounding than the real SFT rows. In particular the SFT difference exceeds the 0.71% same-shape repeat. The random-ID SFT comparison between stock CP=1 and CP=2 gave cosine 0.7475. Matching Flash raised it to 0.9990. For random-ID RL, the matched unsharded gradient cosine was 0.9846 with 60.2% relative error. The signed clipped objective is particularly sensitive here. A forward trace on the same short synthetic pack found the first difference between the two single-rank attention backends at layer 4's full-attention core. Between CP=2 and matched CP=1, the first differing output sampled on rank zero was the layer 2 GDN output projection. These results do not establish shape-independent BF16 execution, and tolerances measured on the real SFT rows should not be used to promise parity on arbitrary synthetic RL batches.
+This fixture remains more sensitive to rounding than the real SFT rows. In particular the SFT difference exceeds the 0.71% same-shape repeat. The random-ID SFT comparison between stock CP=1 and CP=2 gave cosine 0.7475. Matching Flash raised it to 0.9990. For random-ID RL, before controlling normalization and head count, the unsharded Flash comparison had gradient cosine 0.9846 with 60.2% relative error. The signed clipped objective is particularly sensitive here. A forward trace on the same short synthetic pack found the first difference between the two single-rank attention backends at layer 4's full-attention core. An initial trace restricted to rank zero first detected a difference at layer 2’s GDN output projection. A full trace of both ranks, described below, localized an earlier difference. These results do not establish shape-independent BF16 execution, and tolerances measured on the real SFT rows should not be used to promise parity on arbitrary synthetic RL batches.
 
 ## Online ALFWorld lifecycle
 
@@ -154,3 +156,20 @@ Loss equaled the independent masked objective of −0.00398635864 in every row. 
 Two separate invocations of `python3 -m diyrl.long_context.train` exercised the [JSONL entry point](long-context.md#prepared-sft-and-rl-updates). We deliberately used a 14,848-position local budget with eviction disabled to force the 29,511 and 29,002-token rows into separate microbatches. The first invocation took an SFT step with loss 0.74022406 and gradient norm 15.20414. It saved both optimizer shards and the input cursor.
 
 The second invocation loaded the merged NAS checkpoint at iteration 1. It verified the consumed input prefix, skipped that SFT record and trained exactly once on the appended RL record. This test used synthetic scores of −1.5, opposite unit advantages and an external reducer with denominator 262,144 loaded through `--pg-reducer`. Both ranks reported loss 0.00368558 and gradient norm 0.064505. Both checkpoint copies completed and the shared tracker advanced to iteration 2. This checks the CLI and the external package boundary. The frozen-score experiment above isolates numerical equivalence.
+
+## Controlling gated normalization and Flash launches
+
+The two GPUs independently autotuned FLA's gated RMSNorm. On the 247 + 515 fixture one Spark chose 16 rows per forward tile and the other chose 32, both with 16 warps. With a full gather on each GPU, the weights, Q/K/V projections, gates and GDN recurrent outputs compared exactly. The first gated normalization differed at 22 of 4,194,304 BF16 elements, with maximum difference 0.00024414. Splitting the one-GPU projection matrix multiplications into equal halves left that discrepancy unchanged.
+
+The static learner now selects an existing 16-row tile with 16 warps in forward and four in backward, the configuration both Sparks had used on larger shapes. It limits this override to the learner step and checks the FLA source first. On the same short fixture, all 288 recorded intermediate tensors per rank then agreed between the corrected gather and distributed heads. Both still recovered the missing cross-boundary signal. With the seed used by the committed probe, heads recovered the reference norms 64.681 and 153.934 at positions 512 and 1,536. Stock returned zero on the affected peer. The second signal uses a different random draw from the earlier isolated test.
+
+The first remaining CP=1 difference appeared at the first full-attention core, in layer 4. A single 16-query-head Flash call versus two eight-head calls can give different results even with identical Q/K/V. With the gate tile fixed and all 16 heads in a single call, the short control's maximum score difference was 0.08035 nats. The unsharded eight-head control retains every sequence, projection, parameter and gradient on one GPU. It changes only the launch grouping for Flash and matches the gated norm settings. Standard single-Spark training remains unchanged.
+
+| Short RL compared with final CP=2 | Max score gap, nats | Gradient cosine | Gradient error | Input gradient error | Adam delta error |
+|---|---:|---:|---:|---:|---:|
+| Same launches, repeat | 0 | 0.999964 | 1.153% | 1.321% | 5.67% |
+| Unsharded, two eight-head calls | 0.00000095 | 0.999949 | 1.644% | 2.006% | 6.56% |
+| Corrected gather | 0 | 0.999796 | 4.495% | 5.004% | 7.89% |
+| Separate microbatches | 0.00000095 | 0.999745 | 5.410% | 4.985% | 9.38% |
+
+The repeat and split controls used identical launch choices in a disposable process. The final implementation scoped the choices to each update. Repeating the 58,513-token real-history RL case with the final implementation gave the same objective and every score as the original CP=2 test. Sampled gradient cosine was 0.999874 with 1.587% error. The fix removes one source of rank-dependent rounding. BF16 gradients and updates still vary across repetitions and layouts.
