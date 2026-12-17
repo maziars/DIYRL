@@ -22,6 +22,7 @@ BUSY = "the scheduler is still draining"
 _MANAGERS = "sglang.srt.managers"
 _MLX = "sglang.srt.hardware_backend.mlx"
 _DISK_UPDATE = f"{_MANAGERS}.scheduler_components.weight_updater.SchedulerWeightUpdaterManager.update_weights_from_disk"
+_SYNC_RECLAIM = f"{_MANAGERS}.scheduler.Scheduler.process_batch_result"
 _RECLAIM_HOOKS = (
     f"{_MLX}.scheduler_mixin.SchedulerMlxOverlapMixin._finalize_mlx_pending_job",
     f"{_MLX}.tp_worker.MlxTpModelWorker.async_forward_batch_generation_mlx",
@@ -41,7 +42,13 @@ def _report_plugin(_result, controller, state) -> None:
     scheduler = controller.scheduler
     runner = getattr(scheduler.tp_worker, "_mlx_runner", None)
     if runner is not None:
+        import mlx.core as mx
+
+        hooks = _RECLAIM_HOOKS if scheduler.enable_overlap_mlx else (_SYNC_RECLAIM,)
         state[PLUGIN_NAME] = {
+            "live_requests": len(runner._req_caches),
+            "max_total_tokens": runner.pool_size,
+            "active_bytes": mx.get_active_memory(), "peak_bytes": mx.get_peak_memory(),
             # SGLang 0.5.23 rejects input length >= max_req_input_len. The scheduler
             # clamps generated tokens to max_req_len - input_len - 1.
             "max_input_tokens": scheduler.max_req_input_len - 1,
@@ -49,7 +56,7 @@ def _report_plugin(_result, controller, state) -> None:
             "prefill_block": getattr(runner, "_canonical_step", 0),
             "decode_width": getattr(runner, "_fixed_decode_width", 0),
             "pid": os.getpid(), "reload": _DISK_UPDATE in HookRegistry._patched,
-            "reclaim": not scheduler.enable_overlap_mlx or all(hook in HookRegistry._patched for hook in _RECLAIM_HOOKS),
+            "reclaim": all(hook in HookRegistry._patched for hook in hooks),
         }
 
 
@@ -70,6 +77,14 @@ def _reclaim_finished(worker, *_args, **_kwargs) -> None:
             worker._mlx_active_rids.discard(rid)
             worker._req_retraction_count.pop(rid, None)
         finished.clear()
+
+
+def _finish_synchronous(_result, scheduler, batch, result) -> None:
+    # The normal loop has no pending job to finalize. Only after processing
+    # the result has SGLang published the request's reusable radix state.
+    if not scheduler.enable_overlap_mlx and getattr(scheduler.tp_worker, "_mlx_runner", None) is not None:
+        _remember_finished(None, scheduler, batch)
+        _reclaim_finished(scheduler.tp_worker)
 
 
 def _reclaim_at_idle(scheduler) -> None:
@@ -199,6 +214,7 @@ def register() -> None:
         f"{_MANAGERS}.scheduler_components.internal_state.SchedulerInternalStateController._add_memory_usage",
         _report_plugin, HookType.AFTER,
     )
+    HookRegistry.register(_SYNC_RECLAIM, _finish_synchronous, HookType.AFTER)
     HookRegistry.register(_RECLAIM_HOOKS[0], _remember_finished, HookType.AFTER)
     HookRegistry.register(_RECLAIM_HOOKS[1], _reclaim_finished, HookType.BEFORE)
     HookRegistry.register(_RECLAIM_HOOKS[2], _reclaim_at_idle, HookType.BEFORE)
