@@ -52,6 +52,52 @@ To avoid testing each block size only around its own boundaries, a second pass r
 
 The pinned Triton decode implementation can choose how to split the KV reduction using lengths from the whole batch. Setting `SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS=true` on a disposable server removed the discrepancies on all 13 lengths at both 64 and 512. This affects decode only and does not address incompatible prefill checkpoints. The 512 replay with static splits produced 115.4 / 178.8 generated tokens per second empty / primed. The empty trial overlapped checkpoint copying on the host. Treat its timing as confounded. The training runs kept the existing decode configuration.
 
+### Paired Spark replay at wider concurrency
+
+We ran a separate serving replay on both Sparks, reversing the order within each pair of configurations. Each pass used eight distinct held-out ALFWorld prompts × eight trajectories, 192 requests and 16,192 generated tokens. Slots refilled per trajectory. Each server used automatic cache sizing, 512-token prefill blocks and one request per prefill batch. The diagnostic widened both the serving limit and the single padded CUDA graph to the listed width. The guarded training recipe remains at 16.
+
+These are means per Spark, one pass per machine per cell. The last column averages the two machines' median request latencies in the primed pass. The other columns measure aggregate generated tokens per second.
+
+| Slots and Triton splits | Empty start | Primed | Median turn, primed |
+| --- | ---: | ---: | ---: |
+| 16, dynamic | 174.9 | 185.8 | 5.92 s |
+| 16, fixed at 8 | 175.4 | 186.2 | 5.90 s |
+| 32, fixed at 8 | 222.4 | 235.7 | 9.00 s |
+| 48, fixed at 8 | 228.7 | 243.0 | 11.20 s |
+
+Both machines reached each configured concurrency. The input-token hit rate was 80.10% starting empty and 83.34% primed at every width. No request was retracted or retried. At 16, the difference between split policies was under 0.4% in either condition. Moving to 32 with fixed splits gained about 27% throughput. The additional gain at 48 was about 3%, with higher latency. These are serving results on a fixed-length replay. Memory headroom alongside a resident learner and wall time for a full training batch at the wider limits still need validation.
+
+The [pinned Triton backend](https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/layers/attention/triton_backend.py#L182-L232) can divide a request's history into a different number of partial reductions depending on the other requests. Floating-point rounding depends on how those partial results are merged. The [upstream deterministic backend](https://github.com/sgl-project/sglang/pull/10694) also addresses this problem using a per-length rule. Here we only set the static-split environment variable.
+
+With dynamic splits, both Sparks reproduced the discrepancy for lengths 127–129, with a maximum selected-token gap of 0.01751 nats and a maximum queried gap of 0.06261. Greedy IDs stayed the same. With fixed splits, each width matched exactly when offered alone versus with peers at all seven lengths (127, 128, 129, 255, 1,025, 2,049 and 7,402). The three longer prompts also matched on verified warm hits. The two Sparks agreed at each width.
+
+Changing the graph width itself changed the second greedy ID at lengths 128 and 2,049 for both wider graphs relative to 16, even when the target ran alone. Across the 22 matching generated positions before any divergence, the maximum selected-token gap was 0.0982 nats for 32 and 0.1108 for 48. Keep the graph width fixed when comparing cache behavior. A fixed graph can still admit and finish requests individually.
+
+## Intermediate state on the Studio
+
+The native MLX diagnostic (MLX 0.32.5, mlx-lm 0.32.2) copied the live FP32 Gated DeltaNet accumulator inside the Metal kernel at one chosen position per forward. It paired this with the preceding three BF16 convolution inputs and the BF16 attention keys and values through the same position. Model weights stayed BF16. The 24 recurrent layers need 48 MiB of FP32 state and 1.125 MiB of convolution history per retained boundary. The eight attention layers use 32 KiB per token, shared with the existing attention cache. Retaining every possible boundary would add substantial memory pressure.
+
+Capturing alone left the original final logits and cache unchanged. Restoring a snapshot and executing the suffix was more sensitive. The first measured differences included the outputs of a Gated DeltaNet gate projection and the MLP down projection with matching inputs. Keeping a high-precision snapshot alone could not prevent the remaining forward pass from changing.
+
+We tested the seven interior multiples of 512 in each of two consecutive 4,096-token blocks of one recorded history. A case counts as exact when all vocabulary logits match at the end of the block and after one more identical token, relative to an uninterrupted forward in the same configuration.
+
+| Projection scheduling in native MLX | Exact restores |
+| --- | ---: |
+| Unmodified | 2/14 |
+| Both small Gated DeltaNet gates and MLP down projection in 256-row tiles | 10/14 |
+| Also tile full-attention K and V at 256 rows | 14/14 |
+| All five projection types at 512 rows | 14/14 |
+
+The last variant also matched on all 14 alternate suffixes and all 14 independently prefilled prefixes. At the finer 256-token grid, 256-row tiling of all five projections matched 28 of 30 cases, so the 512-grid result does not establish arbitrary-boundary equivalence.
+
+### SGLang check with longer forwards
+
+We also tried a simpler server implementation. It kept the existing last eligible prefill snapshot per producer, split at that position and otherwise advanced to the next absolute multiple of 4,096. It used the five 512-row projection tiles above. This test used the existing auxiliary state pool without the Metal capture hook. The model embedding and the SGLang attention KV pool both reported BF16.
+
+All 42 verified restores matched cold inference on four greedy IDs and their selected and queried logprobs. We checked seven interior prefix lengths per target, with targets of 4,097, 8,193 and 12,225 tokens offered alone and with 15 peers. The six cold controls also matched the original 512-step server. A separate producer crossing 1,024 during decode exposed only the 512-token prefill hit. Prefilling the same history exposed a 1,024-token hit. Both consumers matched cold.
+
+On the four-group Studio replay, the existing setup produced 347.0 / 383.6 generated tokens per second empty / primed. The prototype produced 346.2 / 383.6 with identical uncached token counts. One pass per configuration shows no clear throughput benefit. Keep the simpler 512-step profile. These experiments do not test retaining every intermediate state, pressure-driven eviction, longer histories or hot reload with the prototype.
+
 ## Keeping the Spark engines resident
 
 The [opt-in Spark lifecycle](spark-disk-phases.md#keep-the-spark-engines-alive-between-updates) was checked separately from the interval experiments. After loading a different trained policy in place, the first 2,049-token request had zero cached tokens. Repeating it reused 2,048. The reloaded model and a fresh instance of the same checkpoint agreed on four greedy IDs and 20 selected and queried scores.
