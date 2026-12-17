@@ -26,7 +26,7 @@ class ServingProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cache_options("mlx", 65, 16)
         with self.assertRaises(ValueError):
-            cache_options("mlx", 64, 17)
+            cache_options("mlx", 64, 33)
 
     def test_cuda_uses_one_capture_for_heterogeneous_request_widths(self):
         flags, _ = cache_options("cuda", 256, 16)
@@ -35,13 +35,26 @@ class ServingProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cache_options("cuda", 256, 4)
 
+    def test_each_backend_selects_its_own_padded_width(self):
+        for slots, width in [(1, 16), (16, 16), (17, 32), (32, 32)]:
+            _, env = cache_options("mlx", 512, slots)
+            self.assertEqual(env["SGLANG_MLX_QWEN35_DECODE_WIDTH"], str(width))
+        for width in (16, 32):
+            flags, env = cache_options("cuda", 512, width, cuda_kernels="standard")
+            self.assertEqual(flags[flags.index("--cuda-graph-bs") + 1], str(width))
+            self.assertIn("SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS", env)
+        with self.assertRaises(ValueError):
+            cache_options("cuda", 512, 24)
+
     def test_standard_compute_limits_only_prefill_admission(self):
         flags, env = cache_options("cuda", 256, 16, cuda_kernels="standard")
         self.assertEqual(flags[flags.index("--attention-backend") + 1], "triton")
         self.assertEqual(flags[flags.index("--prefill-max-requests") + 1], "1")
         self.assertEqual(flags[flags.index("--cuda-graph-bs") + 1], "16")
         self.assertNotIn("--enable-deterministic-inference", flags)
-        self.assertEqual(env, {"SGLANG_DIYRL_CANONICAL_PREFILL": "1"})
+        self.assertEqual(env["SGLANG_DIYRL_CANONICAL_PREFILL"], "1")
+        self.assertEqual(env["SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS"], "true")
+        self.assertEqual(flags[flags.index("--triton-attention-num-kv-splits") + 1], "8")
         with self.assertRaises(ValueError):
             cache_options("mlx", 256, 16, cuda_kernels="standard")
 

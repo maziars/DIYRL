@@ -163,7 +163,7 @@ class ModelTopologyTests(unittest.TestCase):
     def test_studio_only_uses_the_same_model_check_as_joint_generation(self):
         receipt = {"version": "v", "manifest_sha256": "abc", "child_pid": 12, "scheduler_pid": 13}
         status = {**receipt, "worker_id": "studio.local", "weight_reload": "in_place", "qwen35_prefill_block": 512,
-                  "decode_width": 16}
+                  "decode_width": 16, "slots": 16}
         with httpx.Client(base_url="http://studio", transport=httpx.MockTransport(
                 lambda _: httpx.Response(200, json=status))) as client:
             for model in (QWEN3, QWEN35_4B):

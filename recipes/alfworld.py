@@ -90,8 +90,8 @@ def command(args, inventory):
         if not isinstance(workers, dict) or len(workers) != nodes:
             raise ValueError("List one spark_disk_workers hostname and origin for each trainer")
         workers = {name: origin(url) for name, url in workers.items()}
-        if len(set(workers.values())) != nodes or slots > 16:
-            raise ValueError("Each Spark sidecar needs a distinct origin and supports up to 16 routing slots")
+        if len(set(workers.values())) != nodes or slots > 32:
+            raise ValueError("Each Spark sidecar needs a distinct origin and supports up to 32 routing slots")
         cmd.extend(["--spark-disk-workers", json.dumps(workers, sort_keys=True), "--generation-request-timeout", "1215"])
         if not mac and not short_4b:
             # The sidecar starts with the smaller of the published and its native context limit.

@@ -23,6 +23,7 @@ class JointPhaseSwap:
         self.spark_slots = spark_slots
         self.verify_serving_profile = verify_serving_profile
         self.pids = None
+        self.spark_width = None
         self.weight_files = None
         self.admitted_backends = set()
 
@@ -128,6 +129,8 @@ class JointPhaseSwap:
                 or mac.get("version") != version or mac.get("manifest_sha256") != digest):
             raise RuntimeError("The Studio did not confirm this manifest with its resident MLX process")
         self.pids = pids
+        mac.update({k: mac_status[k] for k in ("decode_width", "max_total_tokens", "active_token_budget")
+                    if mac_status.get(k) is not None})
         return {self.mac_id: {"backend": "mac", "url": self.mac_origin, "slots": self.mac_slots,
                               "native_version": version, "version": version,
                               "max_context_tokens": min(context, mac_status["max_context_tokens"]),
@@ -144,6 +147,10 @@ class JointPhaseSwap:
                     or min(receipt.get("max_context_tokens", 0), receipt.get("max_input_tokens", 0)) <= 0):
                 raise RuntimeError(f"Spark {name} failed to confirm the expected policy, identity or capacity")
             self.verify_serving_profile("cuda", name, receipt)
+            width = receipt["slots"]
+            if self.spark_width is not None and width != self.spark_width:
+                raise RuntimeError("All Spark workers must keep the same native width throughout a run")
+            self.spark_width = width
             workers[name] = {"backend": "cuda", "slots": self.spark_slots, **{k: receipt[k] for k in
                              ("url", "version", "native_version", "max_context_tokens", "max_input_tokens")}}
         return workers

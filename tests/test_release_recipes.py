@@ -275,7 +275,7 @@ class ReleaseRecipesTests(unittest.TestCase):
     def test_invalid_placement_and_credential_urls_fail_before_print_or_launch(self):
         inventory = self.inventory("one-spark.toml")
         for extra in (("--rollout-mode", "async"), ("--generation", "both"), ("--environments", "mac"),
-                      ("--model", QWEN35_4B, "--spark-generation-slots", "17")):
+                      ("--model", QWEN35_4B, "--spark-generation-slots", "33")):
             with self.subTest(extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.render(inventory, *extra)
         inventory = self.inventory("two-sparks-mac.toml")

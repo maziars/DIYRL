@@ -256,10 +256,10 @@ class JointDriverTests(unittest.TestCase):
         origins = {n:u for n,u in ORIGINS.items() if n!="studio.local"}
         spark = Mock(origins=origins)
         cuda_profile = {"chunked_prefill_size": 512, "prefill_max_requests": 1,
-                        "enable_deterministic_inference": False}
+                        "enable_deterministic_inference": False, "cuda_graph_bs": [16], "triton_attention_num_kv_splits": 8}
         def activate_sparks(path, manifest):
             return {name: {"worker_id":name,"url":url,"version":VERSION,"native_version":VERSION,
-                           "manifest_sha256":manifest_digest(manifest),"slots":2,"native_settings":dict(cuda_profile),
+                           "manifest_sha256":manifest_digest(manifest),"slots":16,"native_settings":dict(cuda_profile),
                            "max_context_tokens":1000,"max_input_tokens":999} for name,url in origins.items()}
         spark.activate.side_effect = activate_sparks
         mac_receipt = {"version":VERSION,"child_pid":12,"scheduler_pid":13}
@@ -298,7 +298,8 @@ class JointDriverTests(unittest.TestCase):
                         joint.activate(actor,client,root,VERSION,1000,60,10,Mock())
                     self.assertEqual(posts, [])
             for key, wrong in (("chunked_prefill_size", 256), ("prefill_max_requests", 2),
-                               ("enable_deterministic_inference", True)):
+                               ("enable_deterministic_inference", True), ("cuda_graph_bs", [32]),
+                               ("triton_attention_num_kv_splits", 4)):
                 with self.subTest(key=key, value=wrong), patch.dict(cuda_profile, {key: wrong}):
                     with self.assertRaisesRegex(RuntimeError, "standard CUDA prefill"):
                         joint.activate(actor,client,root,VERSION,1000,60,10,Mock())

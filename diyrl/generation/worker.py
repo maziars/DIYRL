@@ -24,7 +24,7 @@ from . import PROFILE_CONTEXT_LENGTH
 from .cache_retention import ActivatedPolicyRetention
 from .mlx_reload import BUSY, MODEL_ASSETS, PLUGIN_NAME, REJECTED
 from .protocol import CheckpointFile, Filename, Manifest, Version, file_identity, manifest_digest, validate_generation
-from .qwen35_serving import cache_options, check_model
+from .qwen35_serving import cache_options, check_model, mlx_decode_width
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, TrajectoryScheduler
 
 
@@ -197,7 +197,7 @@ class MacSGLang:
         if plugin.get("reload") is not True or plugin.get("reclaim") is not True or not plugin.get("pid"):
             raise RuntimeError("The native SGLang v0.5.23 process did not load the required DIYRL MLX hooks")
         if self.qwen35_prefill_block is not None and (
-            plugin.get("prefill_block") != self.qwen35_prefill_block or plugin.get("decode_width") != 16
+            plugin.get("prefill_block") != self.qwen35_prefill_block or plugin.get("decode_width") != mlx_decode_width(self.slots)
         ):
             raise RuntimeError("The live MLX runner did not activate the requested Qwen3.5 cache profile")
         if self.qwen35_prefill_block is not None:

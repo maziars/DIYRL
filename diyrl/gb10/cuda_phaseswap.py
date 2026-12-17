@@ -199,6 +199,11 @@ def _install_scheduler_hooks(*, hybrid=False) -> None:
 
         released = getattr(scheduler, "_diyrl_released", False)
         native = {} if released else get_state(scheduler, request).internal_state
+        # The guarded hybrid runner recreates the attention backend on every
+        # resume. Check the live full-attention implementation after capture.
+        if hybrid and not released:
+            backend = scheduler.tp_worker.model_runner.attn_backend.full_attn_backend
+            native["diyrl_static_kv_splits"] = backend.static_kv_splits
         return GetInternalStateReqOutput(internal_state={
             **native,
             STATE_KEY: {

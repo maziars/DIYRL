@@ -188,8 +188,8 @@ def arguments() -> argparse.Namespace:
                 or u.path not in {"", "/"} or u.query or u.fragment for u in origins)
                 or len({(u.scheme, u.hostname, u.port) for u in origins}) != len(workers)):
             parser.error("Each Spark disk worker needs a distinct HTTP origin")
-        if args.spark_generation_slots > 16:
-            parser.error("The current Spark sidecar supports at most 16 slots per Spark")
+        if args.spark_generation_slots > 32:
+            parser.error("The current Spark sidecar supports at most 32 slots per Spark")
     elif args.spark_disk_workers is not None:
         parser.error("--spark-disk-workers requires the disk-sidecar adapter")
     if args.expected_initial_policy and (

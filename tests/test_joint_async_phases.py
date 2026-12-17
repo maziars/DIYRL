@@ -67,7 +67,8 @@ class AsyncDiskPhasesTest(unittest.TestCase):
                        "manifest_sha256": manifest_digest(manifest), "worker_id": name, "slots": 16,
                        "max_context_tokens": 1022, "max_input_tokens": 1017, "native_settings": {
                            "chunked_prefill_size": 512, "prefill_max_requests": 1,
-                           "enable_deterministic_inference": False}}
+                           "enable_deterministic_inference": False, "cuda_graph_bs": [16],
+                           "triton_attention_num_kv_splits": 8}}
                 for name, origin in self.origins.items()}
 
     def release_sparks(self):

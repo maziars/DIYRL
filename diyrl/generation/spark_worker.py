@@ -18,7 +18,7 @@ import psutil
 import uvicorn
 
 from .protocol import Filename, Manifest, Version, manifest_digest, validate_generation
-from .qwen35_serving import SPARK_MAMBA_KV_RATIO, SPARK_MEMORY_FRACTION, token_budget
+from .qwen35_serving import CUDA_WIDTHS, SPARK_MAMBA_KV_RATIO, SPARK_MEMORY_FRACTION, TRITON_KV_SPLITS, token_budget
 from .spark_residency import native_phase, release_cache, reload_and_resume
 from .worker import CheckpointCache
 
@@ -75,7 +75,7 @@ class SparkWorker:
             return {**self.receipt, "in_flight": len(self.in_flight)}
         if self.parked and not self.lock.locked() and self.process.returncode is None:
             return dict(self.parked)
-        return {"worker_id": self.worker_id, "version": None, "child_pid": None, "keep_alive": self.keep_alive,
+        return {"worker_id": self.worker_id, "slots": self.slots, "version": None, "child_pid": None, "keep_alive": self.keep_alive,
                 "state": "unavailable" if self.process or self.version or self.lock.locked() else "released",
                 "in_flight": len(self.in_flight)}
 
@@ -218,13 +218,16 @@ class SparkWorker:
                     if model["weight_version"] != version or Path(model["model_path"]) != directory:
                         raise RuntimeError("Unexpected native checkpoint or policy identity")
                     probe = {"input_ids": [17, 18], "return_logprob": True, "logprob_start_len": -1,
-                             "sampling_params": {"temperature": 0, "max_new_tokens": 1}}
+                             "sampling_params": {"temperature": 0, "max_new_tokens": 2, "ignore_eos": True}}
                     scored = (await self.client.post(self.url + "/generate", json=probe)).raise_for_status().json()
                     validate_generation(scored, 2, version)
+                    if len(scored["output_ids"]) != 2:
+                        raise RuntimeError("The generation probe did not reach CUDA decode")
                     settings = (await self.client.get(self.url + "/server_info")).raise_for_status().json()
                     required = {"weight_version": version, "version": "0.5.9", "device": "cuda", "dtype": "bfloat16",
                                 "attention_backend": "triton", "enable_deterministic_inference": False,
                                 "cuda_graph_bs": [self.slots], "disable_cuda_graph_padding": False,
+                                "triton_attention_num_kv_splits": TRITON_KV_SPLITS,
                                 "disable_cuda_graph": False, "disable_radix_cache": False,
                                 "chunked_prefill_size": self.block, "prefill_max_requests": 1,
                                 "mamba_scheduler_strategy": "no_buffer", "enable_multimodal": False,
@@ -240,6 +243,9 @@ class SparkWorker:
                     inner, = settings["internal_states"]
                     if self.keep_alive:
                         phase = native_phase(inner)
+                        if inner.get("diyrl_static_kv_splits") is not True:
+                            raise RuntimeError("The live Triton backend did not enable static KV splits")
+                        actual["static_kv_splits"] = True
                         if previous and (previous["scheduler_pid"] != phase["pid"]
                                          or previous["child_pid"] != self.process.pid):
                             raise RuntimeError("Spark scheduler identity changed during publication")
@@ -430,7 +436,7 @@ def main():
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", required=True, type=int)
-    parser.add_argument("--slots", type=int, choices=[16], default=16)
+    parser.add_argument("--slots", type=int, choices=CUDA_WIDTHS, default=16)
     parser.add_argument("--prefill-block", type=int, default=512)
     parser.add_argument("--keep-sglang-alive", action="store_true",
                         help="Keep the Qwen3.5 engine and weights in RAM and release the hybrid cache during training")

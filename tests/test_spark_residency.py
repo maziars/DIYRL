@@ -64,7 +64,8 @@ class ResidentWorkerTests(unittest.IsolatedAsyncioTestCase):
                 disable_cuda_graph_padding=False, disable_cuda_graph=False, disable_radix_cache=False,
                 weight_loader_disable_mmap=True, chunked_prefill_size=512, prefill_max_requests=1,
                 mamba_scheduler_strategy="no_buffer", enable_multimodal=False, context_length=4096,
-                max_total_tokens=80000, internal_states=[{STATE_KEY: phase, "effective_max_running_requests_per_dp": 16,
+                triton_attention_num_kv_splits=8, max_total_tokens=80000,
+                internal_states=[{STATE_KEY: phase, "diyrl_static_kv_splits": True, "effective_max_running_requests_per_dp": 16,
                                                        "memory_usage": {"token_capacity": 80000}}]))
         if path == "/update_weights_from_disk":
             args = json.loads(req.content)
@@ -76,8 +77,8 @@ class ResidentWorkerTests(unittest.IsolatedAsyncioTestCase):
         elif path == "/model_info":
             return httpx.Response(200, json={"weight_version": NEXT, "model_path": str(self.worker.cache.root / NEXT)})
         elif path == "/generate":
-            return httpx.Response(200, json={"output_ids": [5], "meta_info": {"weight_version": NEXT,
-                "prompt_tokens": 2, "total_retractions": 0, "output_token_logprobs": [[-1., 5, None]]}})
+            return httpx.Response(200, json={"output_ids": [5, 6], "meta_info": {"weight_version": NEXT,
+                "prompt_tokens": 2, "total_retractions": 0, "output_token_logprobs": [[-1., 5, None], [-2., 6, None]]}})
         else:
             self.assertEqual(path, "/release_memory_occupation")
         return httpx.Response(200, json={})
