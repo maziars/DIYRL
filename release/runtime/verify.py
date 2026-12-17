@@ -138,6 +138,10 @@ def main():
     if args.gpu:
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
             parser.exit(1, "Expected a visible compute capability 12.1 GPU\n")
+        from diyrl.long_context import gate_norm
+
+        gate_norm.bindings()
+        report["fla_gated_norm"] = "verified source and both static launch configurations"
         verify_flash_attention(torch)
         report["gpu"] = torch.cuda.get_device_name()
         report["flash_attention_bf16_256"] = "forward and backward passed"

@@ -323,17 +323,24 @@ def match_flash_backend(learner, *, groups=1):
     assert patched == 8
 
 
+def resume_path(value):
+    if not value:
+        return None
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    if len(path.parts) != 1 or path.name == "..":
+        raise ValueError("Use an absolute checkpoint tree or a single NAS run ID")
+    return Path(os.environ["ARTIFACT_ROOT"]) / "projects/diyrl/runs" / path / "checkpoints/diyrl/train"
+
+
 def main():
     global denominator
     plan = json.loads(Path(os.environ.get("PLAN", "/plan.json")).read_text())
     denominator = plan.get("denominator", 262144)
     output = Path(os.environ["CHECKPOINT_ROOT"]) / "diyrl"
     folder = Path(os.environ["RUN_RANK_DIR"])
-    resume = plan.get("resume")
-    if resume:
-        resume = (
-            Path(os.environ["ARTIFACT_ROOT"]) / "projects/diyrl/runs" / resume / "checkpoints/diyrl/train"
-        )
+    resume = resume_path(plan.get("resume"))
     learner = initialize(
         os.environ.get("HF", "/model"),
         os.environ.get("MEGATRON", "/release"),

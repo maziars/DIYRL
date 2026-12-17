@@ -7,6 +7,22 @@ import torch
 from experiments.static_context.compare_updates import check_gradients, compare
 
 
+class ResumeControls(unittest.TestCase):
+    def test_absolute_checkpoint_needs_no_nas_environment(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from experiments.static_context.verify_update import resume_path
+
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(resume_path("/shared/run/train"), Path("/shared/run/train"))
+            self.assertIsNone(resume_path(None))
+        with patch.dict("os.environ", ARTIFACT_ROOT="/artifacts"):
+            self.assertEqual(resume_path("test-run"), Path("/artifacts/projects/diyrl/runs/test-run/checkpoints/diyrl/train"))
+            with self.assertRaises(ValueError):
+                resume_path("../somewhere")
+
+
 class GradientControls(unittest.TestCase):
     def test_scale_error_survives_perfect_cosine(self):
         ref = {"coverage": torch.ones(3), "grad": torch.tensor([1.0, 2.0, 3.0])}

@@ -12,6 +12,19 @@ Use the [trainer image and assets](../recipes/README.md#prepare-the-trainers) an
 
 For the measured transport, connect the Sparks by QSFP. Pass the corresponding RDMA devices to the trainer containers, allow locked memory, and select the connected interface and HCAs on each host. Confirm the names with `ip link` and `ibv_devinfo`. Set `NCCL_IB_DISABLE=0` explicitly in the head container to enable the online recipe's RDMA override. Different host interface names require matching per-host configuration.
 
+For prepared data, add these options before the image name in the [trainer container command](../recipes/README.md#prepare-the-trainers) on both hosts. Set `HOST_DATA` to the directory containing `updates.jsonl`.
+
+```bash
+--device=/dev/infiniband --ulimit memlock=-1:-1 --mount "type=bind,source=$HOST_DATA,target=/data,readonly"
+```
+
+Run the GPU verifier on each host. Prepare the pinned Qwen3.5-4B model and its matching Megatron conversion once, then share or copy the complete models directory to the second Spark. This command skips the ALFWorld fixtures.
+
+```bash
+python3 release/runtime/verify.py --checkout /opt/DIYRL --gpu
+python3 -m diyrl.prepare_assets --model qwen3.5-4B --only megatron --assets /assets
+```
+
 ## Prepared SFT and RL updates
 
 One nonempty JSONL line describes **one entire optimizer update**. Rank 0 and rank 1 read identical inputs. The preparation layer validates both before any model forward. An update can have a different number of rows and microbatches from the previous one.
@@ -29,11 +42,11 @@ These small synthetic rows illustrate alignment. Supply your own tokenization, r
 
 ### Launch on a pair of Sparks
 
-The standalone command uses a PyTorch process group directly. There is no Ray or SGLang requirement for the prepared-data job. Use a free port, the same `MASTER_ADDR` and `MASTER_PORT` on both ranks, and the direct-link IP of the first Spark. Run this inside each trainer container. Set `RANK=0` on the first and `RANK=1` on the second. The example expects a read-only checkout at `/checkout`, a read-only input at `/data/updates.jsonl`, and a local SSD mount at `/results`.
+The standalone command uses a PyTorch process group directly. There is no Ray or SGLang requirement for the prepared-data job. Use a free port, the same `MASTER_ADDR` and `MASTER_PORT` on both ranks, and the direct-link IP of the first Spark. Run this inside each trainer container. Set `RANK=0` on the first and `RANK=1` on the second. The example expects a read-only checkout at `/opt/DIYRL`, a read-only input at `/data/updates.jsonl`, and a local SSD mount at `/results`.
 
 ```bash
-cd /checkout
-export PYTHONPATH=/checkout:/checkout/upstream/slime:/checkout/upstream/dressage:${PYTHONPATH:-}
+cd /opt/DIYRL
+export PYTHONPATH=/opt/DIYRL:/opt/DIYRL/upstream/slime:/opt/DIYRL/upstream/dressage:${PYTHONPATH:-}
 export LOCAL_RANK=0 WORLD_SIZE=2 MASTER_PORT=29510
 export CUDA_DEVICE_MAX_CONNECTIONS=1 OMP_NUM_THREADS=4
 export NCCL_SOCKET_IFNAME="=${LINK_IFACE}" GLOO_SOCKET_IFNAME="${LINK_IFACE}"
