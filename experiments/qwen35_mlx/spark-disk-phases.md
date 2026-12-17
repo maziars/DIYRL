@@ -14,11 +14,11 @@ docker run -d --init --user 1000:1000 -e HOME=/tmp --gpus all --network host --s
   "$SPARK_SERVING_IMAGE" \
   -m diyrl.generation.spark_worker --worker-id "$SPARK_ID" \
   --checkpoint-cache /policy-cache --token-file /run/generation-token \
-  --host "$SPARK_ADDRESS" --port 29806 --prefill-block 512 --slots 16 \
-  --context-limit 36864 --max-total-tokens 80000
+  --host "$SPARK_ADDRESS" --port 29806 --prefill-block 512 --slots 32 \
+  --context-limit 36864 --max-total-tokens auto --keep-sglang-alive
 ```
 
-For automatic cache sizing, replace `--max-total-tokens 80000` with `--max-total-tokens auto` on both workers. At each activation, after optimizer eviction, SGLang profiles the memory available on that Spark and sizes both caches. This uses a static memory fraction of 0.7 and a recurrent-to-KV memory ratio of 0.9. The numerical guards, 16-wide CUDA graph and per-request context limit stay unchanged. Check the effective token capacity in the publication receipt and the recurrent state count in the native startup log. A numeric limit retains the fixed 64-state pool.
+At activation, after optimizer eviction, SGLang sizes both caches with a static memory fraction of 0.7 and a recurrent-to-KV memory ratio of 0.9. Inspect the effective token capacity in the publication receipt and the recurrent state count in the native log. A numeric limit such as `--max-total-tokens 80000` instead fixes the recurrent pool at four states per slot. For smaller batches use `--slots 16`. Keep the same native width across both Sparks and throughout the run. Set `--spark-generation-slots 32` on the trainer to fill a 32-wide graph. The controller verifies the captured width and eight static Triton KV splits at each activation.
 
 In the recipe inventory, map each Spark’s worker ID to its reachable HTTP(S) origin under `[spark_disk_workers]`. Set `generation_token_file` to the path of the shared token inside the trainer container. The raw trainer accepts the same settings through `--spark-disk-workers` (JSON) and `--generation-token-file`. A Studio that also generates uses the same token. [Inventory examples](../../recipes/README.md#configure-the-workers-your-layout-uses) Each Spark checks the manifest's byte-level identities, local guarded SGLang version, native model path/version, effective scheduler capacity, radix cache, CUDA graph and real output token scores before it opens admission. The 36,864-token native configuration advertises 36,857 input tokens and 36,862 total tokens. The router can hand a longer turn to the Studio under the same policy. Requests sent directly to an undersized Spark get a capacity error.
 
@@ -29,7 +29,7 @@ Process offload pays for a fresh CUDA graph and model load on each Spark every u
 
 ## Keep the Spark engines alive between updates
 
-For the guarded Qwen3.5-4B sidecars, append `--keep-sglang-alive` to **each Spark worker command** above. Use `--max-total-tokens auto` to recompute cache capacity when the learner changes its memory footprint. The trainer checks that both workers agree on the mode. No additional trainer flag or SGLang image rebuild is needed when using the guarded image and a mounted DIYRL checkout.
+The command above enables `--keep-sglang-alive` and recomputes cache capacity after releasing the optimizer. Omit the flag on every Spark for full process release. The trainer checks that both workers agree on the mode. No additional trainer flag or SGLang image rebuild is needed when using the guarded image and a mounted DIYRL checkout.
 
 1. After draining the Sparks, DIYRL fences the served version and pauses each native scheduler. It flushes prefix metadata and frees the full-attention KV buffers, recurrent state, convolution state and request mappings. The worker checks that CUDA reclaimed the expected storage before allowing training.
 2. The CUDA model and process remain resident during training. This costs unified memory. Use the default process release for runs with little memory headroom. The optimizer's separate NVMe swap policy still applies.

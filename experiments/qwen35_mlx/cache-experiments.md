@@ -170,3 +170,26 @@ Activation is part of the cohort time. Total publication also includes manifest 
 Both sync workers generated 16 trajectories per update, including all 402 second-batch turns on the refreshed policy. In async the Studio and two Sparks served 11, 11 and 10 trajectories respectively in batch one. The Studio served all 398 turns of the 32 second-batch trajectories under the previous policy. Its native log shows 395 generation calls finishing strictly inside the first training interval, with a one-second margin at each end. The batch became ready just after the learner decided to wake the Sparks. Both refreshed Spark workers passed their data-plane probes but had no second-batch traffic left to serve. This is a case where in-place loads reduce activation time, yet waking the Sparks at all can waste time.
 
 Both runs completed the optimizer updates, saved at iteration two and shut down their Spark engines. The merged checkpoint in each run had four distributed shards with sizes matching the two host receipts, the prompt cursor at sample 64 and a final policy index covering 426 tensors. These runs did not test resume. In both runs a rollout worker reported a W&B connection reset in its exit callback. Both W&B runs nevertheless reached the finished state and showed the second training step, gradient norm and reward. A longer run would be needed to characterize steady-state overhead, recurring allocator pressure or the memory margin for full-window training.
+
+## Studio concurrency and private cache lifetime
+
+A 256 GiB M5 Ultra served BF16 Qwen3.5-4B through the patched SGLang 0.5.23 MLX worker. Each replay used eight recorded ALFWorld prompts, eight trajectories per prompt, two to four turns each, recorded observation suffixes and 192 live calls. Each pass generated 16,192 tokens across 631,543 input positions. Slots refilled independently. The first pass started empty. The second primed each prompt group outside the timer. These are serving measurements without training or live environment time.
+
+| Worker slots | Empty start, tokens/s | Primed, tokens/s | Primed hit rate | Primed median call |
+| --- | ---: | ---: | ---: | ---: |
+| 16 | 329 | 341 | 70.8% | 3.14 s |
+| 32 | 401 | 482 | 83.3% | 4.32 s |
+
+The automatic worker planned 1,091,072 shared positions at 16 slots and 1,062,400 at 32 from the available memory at each launch. The pinned runner also reserves four auxiliary slots per request slot. Changing slot count therefore changes recurrent cache capacity. A repeat in reverse order reached 342 and 479 generated tokens/s primed. An earlier fixed-pool control at 196,608 positions and 36,864 context reached 350 and 413 tokens/s from empty, then 377 and 485 primed. Timing variation and hit rates prevent attributing a speedup to automatic memory sizing.
+
+To hold cache work fixed, 64 greedy requests each reused exactly 2,048 of 2,049 input tokens and generated 96 tokens. The 16-slot worker reached 651 generated tokens/s and the 32-slot worker reached 949. All returned IDs and selected scores agreed across these requests. Single and concurrent probes agreed at 11 prompt lengths from 127 to 12,225. All five reusable cases hit their intended prefix and matched cold scores. On both widths, refreshing the same weights with a new policy version preserved the scheduler PID and cleared a previously verified 2,048-token hit. These tests did not fill the 262,144-position context or measure hours of sustained memory pressure.
+
+### Regression for one-token requests
+
+The original cleanup hook ran during MLX overlap scheduling. Canonical Qwen3.5 serving disables overlap. In the synchronous loop, a request can finish in prefill and leave its private buffers allocated until a later decode. The original plugin also returned a successful cleanup status whenever overlap was disabled. With no intervening decode, one warm-up and 12 single-token requests left 13 private entries. After adding a hook following synchronous result processing, the same sequence left zero. MLX active memory at the end dropped from 16.13 to 14.05 GiB in the 196,608-position comparison. Retained radix prefixes are intentional.
+
+Run the following against an idle, disposable native MLX server with the 512-token profile. It flushes that server's cache, checks the private request count after every one-token reply and requires 12 real 512-token hits.
+
+```bash
+python3 experiments/qwen35_mlx/mlx_completion_probe.py --url http://127.0.0.1:30000
+```
