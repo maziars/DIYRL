@@ -38,7 +38,7 @@ These small synthetic rows illustrate alignment. Supply your own tokenization, r
 
 * SFT labels are **unshifted** and have exactly the input length. Mask the first token and ignored targets with `-100`. The label at position t uses the output at t−1 of the same row. Supervised tokens receive equal weight over the whole optimizer update.
 * RL arrays describe the response suffix, including zero-mask observation positions. At least one prompt token is required. Each score must correspond to the exact sampled ID. Advantages may be per response token or a scalar per row. Provide a rollout ID on every row or omit all IDs. Give segments of the same rollout the same ID for token-weighted rollout reduction. The default prepared RL loss averages over logical rollouts.
-* To customize just the policy gradient, pass `--pg-reducer my_package.loss.make_reducer`. Install that package on **both** trainers. Slime calls the factory with total lengths, response lengths, global response masks and a per-token averaging flag. It returns a callable on local response losses. For a fixed denominator C, return the CP-local masked sum divided by C. Slime applies the outer 1/B factor, where B is the count of logical rollouts. A second division by CP size, number of segments or accumulation length gives the wrong gradient. The [hardware test](../experiments/static_context/verify_update.py) has an example. The training library does not choose C.
+* To customize just the policy gradient, pass `--pg-reducer my_package.loss.make_reducer`. Install that package on **both** trainers. Slime calls the factory with total lengths, response lengths, global response masks and a per-token averaging flag. It returns a callable on local response losses. For a fixed denominator C, return the CP-local masked sum divided by C. Slime applies the outer 1/B factor, where B is the count of logical rollouts. A second division by CP size, number of segments or accumulation length gives the wrong gradient. The [hardware test](../experiments/static_context/verify_update.py) has an example. Set the same denominator on both ranks and keep it fixed across resume. The trainer checks the reducer import path. The caller controls any settings read inside that reducer.
 
 ### Launch on a pair of Sparks
 
@@ -49,9 +49,11 @@ cd /opt/DIYRL
 export PYTHONPATH=/opt/DIYRL:/opt/DIYRL/upstream/slime:/opt/DIYRL/upstream/dressage:${PYTHONPATH:-}
 export LOCAL_RANK=0 WORLD_SIZE=2 MASTER_PORT=29510
 export CUDA_DEVICE_MAX_CONNECTIONS=1 OMP_NUM_THREADS=4
+: "${RANK:?set RANK on each host}" "${MASTER_ADDR:?set the rank-zero IP}"
+: "${LINK_IFACE:?set the QSFP interface}" "${LINK_HCAS:?set the connected RDMA ports}"
+export RANK MASTER_ADDR
 export NCCL_SOCKET_IFNAME="=${LINK_IFACE}" GLOO_SOCKET_IFNAME="${LINK_IFACE}"
 export NCCL_IB_DISABLE=0 NCCL_IB_HCA="=${LINK_HCAS}"
-: "${RANK:?set RANK on each host}" "${MASTER_ADDR:?set the rank-zero IP}"
 python3 -m diyrl.long_context.train \
   --hf-checkpoint /assets/models/Qwen3.5-4B \
   --megatron-checkpoint /assets/models/Qwen3.5-4B_torch_dist \
@@ -68,12 +70,12 @@ With `--prune-local`, each Spark retains the newest staged iteration and removes
 
 ## Online ALFWorld
 
-Use a two-Spark inventory with [the Qwen3.5 sidecars](../experiments/qwen35_mlx/spark-disk-phases.md). Start with a short smoke run in the Ray head container.
+The prepared-data command above skips game assets. Run `python3 -m diyrl.prepare_assets --assets /assets --only alfworld` once and make the resulting `/assets/alfworld` tree available at that path on both Sparks. [Start the two-node Ray cluster](training-reference.md#start-a-two-spark-ray-cluster) and use a two-Spark inventory with [the Qwen3.5 sidecars](../experiments/qwen35_mlx/spark-disk-phases.md). Start with a short smoke run in the Ray head container.
 
 ```bash
 python3 -m recipes.alfworld /tmp/diyrl.toml --model qwen3.5-4B \
   --context-parallel-size 2 --optimizer-eviction auto \
-  --smoke --last-iteration 2 --output "${CHECKPOINT_ROOT:-/results}/diyrl" --run
+  --smoke --last-iteration 2 --output "${CHECKPOINT_ROOT:-/results}/diyrl-online" --run
 ```
 
 This changes the learner. The generation workers still have their own context and KV limits. The 8,192-position smoke profile and 36,864-position Spark-only serving profile cannot generate a 262,144-position turn. For a larger history, supply prepared examples or a generator with verified capacity. The controller can send eligible requests to a Mac while the Sparks train. A spill already made for generation stays out through gradient synchronization in auto or always mode. Terminal shutdown restores the optimizer. The default CP=1 paths retain their existing KL and phase behavior.
