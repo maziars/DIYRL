@@ -1,4 +1,4 @@
-"""Serve a verified Qwen3.5 checkpoint and fully release its CUDA process between learner phases."""
+"""Serve verified Qwen3.5 checkpoints with process or cache release between learner phases."""
 
 import argparse
 import asyncio
@@ -19,6 +19,7 @@ import uvicorn
 
 from .protocol import Filename, Manifest, Version, manifest_digest, validate_generation
 from .qwen35_serving import SPARK_MAMBA_KV_RATIO, SPARK_MEMORY_FRACTION, token_budget
+from .spark_residency import native_phase, release_cache, reload_and_resume
 from .worker import CheckpointCache
 
 
@@ -48,13 +49,16 @@ def memory(pgid):
 
 
 class SparkWorker:
-    def __init__(self, worker_id, cache, block, slots, max_total_tokens, timeout, *, context_limit=36864):
+    def __init__(self, worker_id, cache, block, slots, max_total_tokens, timeout, *, context_limit=36864,
+                 keep_alive=False):
         self.worker_id = worker_id
         self.cache = cache
         self.block = block
         self.slots = slots
         self.max_total_tokens = max_total_tokens
         self.context_limit = context_limit
+        self.keep_alive = keep_alive
+        self.parked = None
         self.timeout = timeout
         self.process = None
         self.version = None
@@ -69,7 +73,9 @@ class SparkWorker:
     def status(self):
         if self.receipt and self.process is not None and self.process.returncode is None:
             return {**self.receipt, "in_flight": len(self.in_flight)}
-        return {"worker_id": self.worker_id, "version": None, "child_pid": None,
+        if self.parked and not self.lock.locked() and self.process.returncode is None:
+            return dict(self.parked)
+        return {"worker_id": self.worker_id, "version": None, "child_pid": None, "keep_alive": self.keep_alive,
                 "state": "unavailable" if self.process or self.version or self.lock.locked() else "released",
                 "in_flight": len(self.in_flight)}
 
@@ -103,7 +109,7 @@ class SparkWorker:
             (directory / ".pruned").touch()
 
     async def stop(self):
-        self.receipt = None
+        self.receipt = self.parked = None
         child = self.process
         before = memory(child.pid if child else None)
         if child:
@@ -146,6 +152,34 @@ class SparkWorker:
                 self.prune()
                 return closed
 
+    async def park(self, version):
+        """Close admissions and keep only the model and paused engine during training."""
+        async with self.lock:
+            if not self.keep_alive or self.version != version or self.in_flight:
+                raise HTTPException(409, "An idle, persistent Spark engine on the requested policy is required")
+            if self.parked and self.process.returncode is None:
+                return self.parked
+            if self.status().get("version") != version:
+                raise HTTPException(409, "The Spark policy is not ready to be parked")
+            self.retire(version)
+            ready, self.receipt = self.receipt, None
+            try:
+                before = memory(self.process.pid)
+                async with asyncio.timeout(self.timeout):
+                    phase = await release_cache(self.client, self.url, ready)
+                self.parked = {
+                    "worker_id": self.worker_id, "state": "parked", "version": None,
+                    "retired_version": version, "in_flight": 0, "child_pid": self.process.pid,
+                    "scheduler_pid": phase["pid"], "released_bytes": phase["released_bytes"],
+                    "kv_bytes": phase["kv_bytes"], "context_length": ready["native_settings"]["context_length"],
+                    "before": before, "after": memory(self.process.pid),
+                }
+                self.prune()
+                return self.parked
+            except BaseException:
+                await self.stop()
+                raise
+
     async def activate(self, version):
         started = monotonic()
         directory = self.cache.root / version
@@ -154,9 +188,16 @@ class SparkWorker:
                 self.require_open(version)
                 if self.status().get("version") == version:
                     return self.receipt
-                if self.process or self.in_flight:
+                previous = self.parked
+                if previous:
+                    owner, step = previous["retired_version"].split("-")
+                    run, new_step = version.split("-")
+                    if run != owner or int(new_step) <= int(step):
+                        raise HTTPException(409, "A parked engine requires a later policy from the same run")
+                if (self.process and not previous) or self.in_flight:
                     raise HTTPException(409, "Release the previous Spark generation phase before activation")
                 self.version = version
+                self.parked = None
                 try:
                     manifest = self.cache.manifest(version)
                     context = min(manifest.context_length, self.context_limit)
@@ -165,32 +206,14 @@ class SparkWorker:
                     if await asyncio.to_thread(self.cache.missing, manifest):
                         raise HTTPException(409, "The staged checkpoint differs from its manifest")
                     self.require_open(version)
-                    with socket.socket() as sock:
-                        sock.bind(("127.0.0.1", 0))
-                        port = sock.getsockname()[1]
-                    self.url = f"http://127.0.0.1:{port}"
-                    with (directory / ".spark-sglang.log").open("ab") as log:
-                        self.process = await asyncio.create_subprocess_exec(
-                            sys.executable, "-m", "diyrl.generation.qwen35_serving",
-                            "--backend", "cuda", "--cuda-kernels", "standard", "--slots", str(self.slots),
-                            "--prefill-block", str(self.block), "--model-path", str(directory),
-                            "--weight-version", version, "--context-length", str(context),
-                            "--max-total-tokens", "auto" if self.max_total_tokens is None else str(self.max_total_tokens),
-                            "--port", str(port),
-                            stdout=log, stderr=log, start_new_session=True,
-                        )
-                    while self.process.returncode is None:
-                        if (directory / ".released").exists():
-                            raise HTTPException(409, "Spark activation was superseded by release")
-                        try:
-                            identity = await self.client.get(self.url + "/model_info", timeout=3)
-                            if identity.is_success:
-                                break
-                        except httpx.TransportError:
-                            pass
-                        await asyncio.sleep(.25)
+                    metrics = {}
+                    if previous:
+                        if self.process.returncode is not None or previous["context_length"] != context:
+                            raise RuntimeError("Cannot resume the parked Spark engine on this checkpoint")
+                        metrics = await reload_and_resume(self.client, self.url, directory, version)
+                        identity = (await self.client.get(self.url + "/model_info")).raise_for_status()
                     else:
-                        raise RuntimeError(f"Spark SGLang exited during initialization; see {directory}/.spark-sglang.log")
+                        identity = await self._launch(directory, version, context)
                     model = identity.json()
                     if model["weight_version"] != version or Path(model["model_path"]) != directory:
                         raise RuntimeError("Unexpected native checkpoint or policy identity")
@@ -206,6 +229,8 @@ class SparkWorker:
                                 "chunked_prefill_size": self.block, "prefill_max_requests": 1,
                                 "mamba_scheduler_strategy": "no_buffer", "enable_multimodal": False,
                                 "context_length": context, "max_total_tokens": self.max_total_tokens}
+                    if self.keep_alive:
+                        required["weight_loader_disable_mmap"] = True
                     if self.max_total_tokens is None:
                         required.update(mem_fraction_static=SPARK_MEMORY_FRACTION,
                                         mamba_full_memory_ratio=SPARK_MAMBA_KV_RATIO)
@@ -213,6 +238,13 @@ class SparkWorker:
                     if actual != required:
                         raise RuntimeError(f"Native CUDA settings do not match the guarded profile: {actual}")
                     inner, = settings["internal_states"]
+                    if self.keep_alive:
+                        phase = native_phase(inner)
+                        if previous and (previous["scheduler_pid"] != phase["pid"]
+                                         or previous["child_pid"] != self.process.pid):
+                            raise RuntimeError("Spark scheduler identity changed during publication")
+                        metrics.update(scheduler_pid=phase["pid"], kv_bytes=phase["kv_bytes"],
+                                       load_mode="in_place" if previous else "initial")
                     if inner["effective_max_running_requests_per_dp"] < self.slots:
                         raise RuntimeError("Native CUDA scheduler cannot serve the requested slots")
                     if scored["meta_info"].get("total_retractions") != 0:
@@ -225,7 +257,7 @@ class SparkWorker:
                     if self.max_total_tokens is None and capacity < context:
                         raise RuntimeError(f"Profiled KV pool holds {capacity} tokens, below context {context}")
                     limit = min(context, capacity)
-                    self.receipt = {"worker_id": self.worker_id, "slots": self.slots, "state": "ready",
+                    self.receipt = {**metrics, "worker_id": self.worker_id, "slots": self.slots, "state": "ready",
                                     "version": version, "native_version": version,
                                     "manifest_sha256": manifest_digest(manifest), "child_pid": self.process.pid,
                                     "max_context_tokens": limit - 2, "max_input_tokens": limit - 7,
@@ -236,6 +268,35 @@ class SparkWorker:
                 except BaseException:
                     await self.stop()
                     raise
+
+    async def _launch(self, directory, version, context):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}"
+        with (directory / ".spark-sglang.log").open("ab") as log:
+            self.process = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "diyrl.generation.qwen35_serving",
+                "--backend", "cuda", "--cuda-kernels", "standard", "--slots", str(self.slots),
+                "--prefill-block", str(self.block), "--model-path", str(directory),
+                "--weight-version", version, "--context-length", str(context),
+                "--max-total-tokens", "auto" if self.max_total_tokens is None else str(self.max_total_tokens),
+                "--port", str(port), *(["--keep-sglang-alive"] if self.keep_alive else []),
+                stdout=log, stderr=log, start_new_session=True,
+            )
+        while self.process.returncode is None:
+            if (directory / ".released").exists():
+                raise HTTPException(409, "Spark activation was superseded by release")
+            try:
+                identity = await self.client.get(self.url + "/model_info", timeout=3)
+                if identity.is_success:
+                    break
+            except httpx.TransportError:
+                pass
+            await asyncio.sleep(.25)
+        else:
+            raise RuntimeError(f"Spark SGLang exited during initialization; see {directory}/.spark-sglang.log")
+        return identity
 
     async def generate(self, version, payload):
         if self.status().get("version") != version:
@@ -339,6 +400,10 @@ def create_app(worker, token):
     async def activate(version: Version):
         return await worker.activate(version)
 
+    @app.post("/park")
+    async def park(version: Version):
+        return await worker.park(version)
+
     @app.post("/release")
     async def release(version: Version):
         return await worker.release(version)
@@ -367,6 +432,8 @@ def main():
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--slots", type=int, choices=[16], default=16)
     parser.add_argument("--prefill-block", type=int, default=512)
+    parser.add_argument("--keep-sglang-alive", action="store_true",
+                        help="Keep the Qwen3.5 engine and weights in RAM and release the hybrid cache during training")
     parser.add_argument("--context-limit", type=int, default=36864)
     parser.add_argument("--max-total-tokens", type=token_budget, default=80000,
                         help="Aggregate token limit, or auto to size KV and recurrent pools after optimizer eviction")
@@ -376,7 +443,8 @@ def main():
             or (args.max_total_tokens is not None and args.context_limit > args.max_total_tokens)):
         parser.error("Invalid worker cache budget or timeout")
     worker = SparkWorker(args.worker_id, CheckpointCache(args.checkpoint_cache), args.prefill_block,
-                         args.slots, args.max_total_tokens, args.timeout, context_limit=args.context_limit)
+                         args.slots, args.max_total_tokens, args.timeout, context_limit=args.context_limit,
+                         keep_alive=args.keep_sglang_alive)
     # HTTPX keeps idle sockets for five seconds. Let the client retire them
     # first so a new generation POST does not race the server's idle close.
     uvicorn.run(create_app(worker, args.token_file.read_text().strip()), host=args.host, port=args.port,

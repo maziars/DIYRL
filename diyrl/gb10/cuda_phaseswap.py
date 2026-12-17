@@ -1,7 +1,7 @@
 """Keep CUDA SGLang weights resident while releasing its GB10 KV allocations.
 
 This adapter uses the SGLang 0.5.9 scheduler spawn hook and the native memory
-RPCs. It applies only to isolated, single-GPU dense MHA engines.
+RPCs. It applies only to isolated, single-GPU dense MHA and guarded Qwen3.5 engines.
 """
 
 from importlib.metadata import version
@@ -18,16 +18,29 @@ logger = logging.getLogger(__name__)
 
 
 def _cache_storages(runner):
-    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+    from sglang.srt.mem_cache.memory_pool import (
+        HybridLinearKVPool, HybridReqToTokenPool, MHATokenToKVPool, ReqToTokenPool,
+    )
 
     pool = runner.token_to_kv_pool
     requests = runner.req_to_token_pool
-    if (type(pool) is not MHATokenToKVPool or type(requests) is not ReqToTokenPool
-            or pool.enable_custom_mem_pool):
-        raise RuntimeError("The GB10 phase swap requires the standard dense MHA and request pools")
+    tensors = [requests.req_to_token]
+    if type(pool) is HybridLinearKVPool and type(requests) is HybridReqToTokenPool:
+        mamba = requests.mamba_pool
+        if (pool.mamba_pool is not mamba or mamba.enable_custom_mem_pool or pool.use_mla
+                or runner.server_args.mamba_scheduler_strategy != "no_buffer"
+                or runner.server_args.speculative_algorithm or not runner._diyrl_hybrid):
+            raise RuntimeError("Unsupported hybrid serving pool for GB10 phase swap")
+        state = mamba.mamba_cache
+        tensors.extend([state.temporal, *state.conv, requests.req_index_to_mamba_index_mapping])
+        pool = pool.full_kv_pool
+    elif type(requests) is not ReqToTokenPool or runner._diyrl_hybrid:
+        raise RuntimeError("Unexpected GB10 request pool")
+    if type(pool) is not MHATokenToKVPool or pool.enable_custom_mem_pool:
+        raise RuntimeError("The GB10 phase swap requires the standard full-attention buffers")
     storages = []
     addresses = set()
-    for tensor in (*pool.k_buffer, *pool.v_buffer, requests.req_to_token):
+    for tensor in (*pool.k_buffer, *pool.v_buffer, *tensors):
         storage = tensor.untyped_storage()
         address = storage.data_ptr()
         if not (tensor.is_cuda and tensor.is_contiguous() and tensor.storage_offset() == 0 and tensor.nbytes
@@ -92,6 +105,10 @@ def _rebuild_memory_pool(runner):
     # changed. Charge this engine's retained allocations to its share.
     available_gib = get_available_gpu_memory(runner.device, runner.gpu_id)
     resident_gib = torch.cuda.memory_reserved(runner.gpu_id) / (1 << 30)
+    if getattr(runner, "_diyrl_hybrid", False) is True:
+        # Profiling overwrites this value. Restore the configured limit (including
+        # None for automatic sizing) before profiling the next generation phase.
+        runner.server_args.max_mamba_cache_size = runner._diyrl_mamba_limit
     runner.init_memory_pool(available_gib + resident_gib)
     logger.info(
         "GB10 KV wake with %.2f GiB available and %.2f GiB reserved by this engine allocated %d tokens",
@@ -116,6 +133,12 @@ def _resume(scheduler, request):
     slots = runner.server_args.max_running_requests or runner.max_total_num_tokens // 2
     runner.max_running_requests = min(slots, runner.req_to_token_pool.size)
     runner.init_attention_backend()
+    if runner._diyrl_hybrid:
+        # The parked graph refers to the old pools. The scheduler stays paused
+        # until capture has bound the graph to the new KV and recurrent storage.
+        runner.init_device_graphs()
+        if runner.graph_runner is None:
+            raise RuntimeError("Failed to restore the guarded CUDA decode graph")
     worker.max_total_num_tokens = runner.max_total_num_tokens
     worker.max_running_requests = runner.max_running_requests
     worker.max_req_len = min(worker.model_config.context_len - 1, runner.max_token_pool_size - 1)
@@ -145,7 +168,7 @@ def _resume(scheduler, request):
     return ResumeMemoryOccupationReqOutput()
 
 
-def _install_scheduler_hooks() -> None:
+def _install_scheduler_hooks(*, hybrid=False) -> None:
     from sglang.srt.managers.io_struct import GetInternalStateReqOutput
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -156,6 +179,9 @@ def _install_scheduler_hooks() -> None:
     get_state = Scheduler.get_internal_state
 
     def init_memory_pool(runner, total_gpu_memory):
+        runner._diyrl_hybrid = hybrid
+        if hybrid:
+            runner._diyrl_mamba_limit = runner.server_args.max_mamba_cache_size
         initialize(runner, total_gpu_memory)
         runner._diyrl_kv_bytes = sum(storage.nbytes() for storage in _cache_storages(runner))
 
@@ -201,7 +227,7 @@ def _install_scheduler_hooks() -> None:
 def _run_scheduler(*args, **kwargs):
     from sglang.srt.managers.scheduler import run_scheduler_process
 
-    _install_scheduler_hooks()
+    _install_scheduler_hooks(hybrid=os.environ.get("SGLANG_DIYRL_CANONICAL_PREFILL") == "1")
     run_scheduler_process(*args, **kwargs)
 
 

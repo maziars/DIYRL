@@ -79,14 +79,15 @@ def phase_metrics(event):
     values.update(_numbers(prefix, event, ("seconds", "unix_seconds", *PHASE_FIELDS.get(phase, ()))))
     if phase == "publish" and event.get("load_mode") in ("initial", "in_place"):
         values[f"{prefix}/in_place"] = int(event["load_mode"] == "in_place")
-    if phase in ("cohort_publish", "spark_process_release"):
+    if phase in ("cohort_publish", "spark_process_release", "spark_cache_release"):
         if studio := event.get("studio"):
             values.update(_numbers(f"{prefix}/studio", studio, ("slots", "routing_slots")))
         for name, receipt in event.get("workers", {}).items():
             if re.fullmatch(r"[A-Za-z0-9_.-]+", name):
                 values.update(_numbers(f"{prefix}/worker/{name}", receipt, (
                     "slots", "routing_slots", "child_pid", "max_context_tokens", "max_input_tokens", "released_bytes",
-                    "stage_seconds", "load_seconds", "activate_seconds", "transferred_bytes",
+                    "stage_seconds", "load_seconds", "rebuild_seconds", "activate_seconds", "transferred_bytes",
+                    "scheduler_pid", "kv_bytes",
                 )))
         for name, probe in event.get("data_plane_probes", {}).items():
             if re.fullmatch(r"[A-Za-z0-9_.-]+", name):

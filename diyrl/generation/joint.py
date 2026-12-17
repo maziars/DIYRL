@@ -59,13 +59,20 @@ class JointPhaseSwap:
             raise RuntimeError("All configured Spark sidecars must confirm native process exit before training")
         return released
 
+    def _yield_sparks(self, rollout_id, record):
+        started = monotonic()
+        if getattr(self.sparks, "keep_alive", False) is True:
+            workers = self.sparks.park()
+            record("spark_cache_release", started, rollout_id, workers=workers)
+        else:
+            workers = self._release_sparks()
+            record("spark_process_release", started, rollout_id, workers=workers)
+
     def release(self, rollout_id, record):
         started = monotonic()
         self._drain_cohort()
         record("cohort_drain", started, rollout_id)
-        started = monotonic()
-        released = self._release_sparks()
-        record("spark_process_release", started, rollout_id, workers=released)
+        self._yield_sparks(rollout_id, record)
 
     def enter_training(self, actor, rollout_id, record):
         self.release(rollout_id, record)
@@ -101,9 +108,7 @@ class JointPhaseSwap:
         if "cuda" in self.admitted_backends:
             raise RuntimeError("Drain Spark admission before restoring optimizer memory")
         if self.sparks.target is not None:
-            started = monotonic()
-            released = self._release_sparks()
-            record("spark_process_release", started, rollout_id, workers=released)
+            self._yield_sparks(rollout_id, record)
             self._restore_optimizer(actor, rollout_id, record)
 
     def _admit(self, workers):
@@ -241,4 +246,11 @@ class JointPhaseSwap:
                 record("spark_process_release", started, rollout_id, workers=released, terminal=True)
                 self._restore_optimizer(completed_actor, rollout_id, record, terminal=True)
         finally:
-            self.routing.close()
+            try:
+                if getattr(self.sparks, "keep_alive", False) is True and self.sparks.parked is not None:
+                    started = monotonic()
+                    workers = self._release_sparks()
+                    if record is not None:
+                        record("spark_process_release", started, rollout_id, workers=workers, terminal=True)
+            finally:
+                self.routing.close()

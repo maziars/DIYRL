@@ -91,6 +91,8 @@ def main():
                              "The default deterministic kernels support per-request sampling seeds.")
     parser.add_argument("--model-path", type=Path, required=True)
     parser.add_argument("--weight-version", required=True)
+    parser.add_argument("--keep-sglang-alive", action="store_true",
+                        help="Enable GB10 hybrid cache release and rebuild between training phases")
     parser.add_argument("--prefill-block", type=int, required=True)
     parser.add_argument("--slots", type=int, default=16)
     parser.add_argument("--context-length", type=int, default=34816)
@@ -141,6 +143,20 @@ def main():
             "--dtype", "bfloat16", "--context-length", str(args.context_length),
             "--max-running-requests", str(args.slots),
             "--skip-server-warmup", *flags]
+    if args.keep_sglang_alive:
+        if args.backend != "cuda" or args.cuda_kernels != "standard":
+            parser.error("Persistent Spark engines require the guarded standard CUDA profile")
+        from sglang.srt.server_args import prepare_server_args
+        from sglang.srt.utils import kill_process_tree
+        from diyrl.gb10.cuda_phaseswap import _launch_http
+
+        try:
+            # On GB10, SGLang's read-based loader avoids the very slow path
+            # copying file-backed tensors to CUDA. It reads one HF shard at a time.
+            _launch_http(prepare_server_args([*argv[3:], "--weight-loader-disable-mmap"]))
+        finally:
+            kill_process_tree(os.getpid(), include_parent=False)
+        return
     os.execv(sys.executable, argv)
 
 
