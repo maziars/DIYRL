@@ -16,7 +16,7 @@ The worker samples available RAM and the Metal working-set limit at startup. It 
 
 The worker checks the live pool size and slot count on startup and after each policy refresh. Authenticated `/status` reports the shared `max_total_tokens` and private `active_token_budget`. Each active request reserves prompt plus maximum output, rounded up to at least 4,096 positions and then to the next power of two. A prefix hit still needs private state. At 262,144 positions each private cache alone costs 8 GiB. A 32-slot Studio cannot hold 32 such histories in 256 GiB alongside its model and shared cache. Short requests can fill all slots. Longer requests queue in arrival order, with one deadline for waiting and execution. If even one full context cannot fit, startup fails.
 
-The worker frees completed private caches after publishing their reusable prefix. Overlap and synchronous scheduling have separate completion hooks. A transport failure leaves the request charged until a verified native drain and policy reload. Check `unconfirmed_requests` if requests start queuing after connection failures.
+The worker frees completed private caches after publishing their reusable prefix. Overlap and synchronous scheduling have separate completion hooks. A failure to connect or acquire a connection returns the reservation immediately. If delivery is uncertain, the worker keeps the reservation until a verified native drain and policy reload. Check `unconfirmed_requests` if requests start queuing after connection failures.
 
 ## Why the prefill and reuse intervals match
 

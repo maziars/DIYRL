@@ -2,7 +2,7 @@
 
 ## Test conditions
 
-Two GB10s with 128 GB of shared system memory each, one process per Spark, a direct QSFP link, RDMA and rank-local NVMe. The learner used BF16 weights, FP32 accumulated gradients, distributed Adam, one recomputed layer per checkpoint, TP=PP=DP=1 and CP=2. The PyTorch allocator ceiling was 94 GiB per process. The installed ARM64 image was the existing rc3 trainer. All Python code under test came from the mounted checkout and the [pinned submodules](upstream.md). No new CUDA build was used.
+Two GB10s with 128 GB of shared system memory each, one process per Spark, a direct QSFP link, RDMA and rank-local NVMe. The learner used BF16 weights, FP32 accumulated gradients, distributed Adam, one recomputed layer per checkpoint, TP=PP=DP=1 and CP=2. The PyTorch allocator ceiling was 94 GiB per process. The installed ARM64 image was the existing rc3 trainer. All Python code under test came from the mounted checkout and the [pinned submodules](upstream.md). See the [separate release checks](qualification.md#v020-trainer-and-resume-checks) for the tests repeated on the newly compiled trainer.
 
 We first measured head sharding, packing, transfer and lifecycle behavior. A subsequent short-input investigation identified a rank-dependent FLA kernel choice. The [final kernel controls](#controlling-gated-normalization-and-flash-launches) below distinguish the retests from those original measurements.
 
@@ -84,6 +84,8 @@ The GB10 adapter now extends only those two matrix inputs to at least 512 rows. 
 This fixture remains more sensitive to rounding than the real SFT rows. In particular the SFT difference exceeds the 0.71% same-shape repeat. The random-ID SFT comparison between stock CP=1 and CP=2 gave cosine 0.7475. Matching Flash raised it to 0.9990. For random-ID RL, before controlling normalization and head count, the unsharded Flash comparison had gradient cosine 0.9846 with 60.2% relative error. The signed clipped objective is particularly sensitive here. A forward trace on the same short synthetic pack found the first difference between the two single-rank attention backends at layer 4's full-attention core. An initial trace restricted to rank zero first detected a difference at layer 2’s GDN output projection. A full trace of both ranks, described below, localized an earlier difference. These results do not establish shape-independent BF16 execution, and tolerances measured on the real SFT rows should not be used to promise parity on arbitrary synthetic RL batches.
 
 ## Online ALFWorld lifecycle
+
+The [v0.2.0 release checks](qualification.md#qwen35-4b-with-static-cp2) cover persistent Spark servers, real policy gradients, a shared checkpoint and Studio-assisted resume. The earlier short check below used process release and a smaller rollout budget.
 
 The two-update sync check used two prompts × two samples, up to four environment actions, a 256-token response limit and 8,192-position Spark sidecars. Both learners imported the mounted upstream actor. The two CUDA SGLang processes served a versioned HF export with prefix caching, drained and exited before each training phase. The trainer deferred optimizer restore until after gradient synchronization. Both rounds verified the reload. The first round had only master weights to spill (7.83 GiB per rank). The second had 23.50 GiB with the Adam moments initialized.
 

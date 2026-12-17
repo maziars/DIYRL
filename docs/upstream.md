@@ -37,7 +37,7 @@ The baseline was the public checkout at `aa18b5c` with its original Slime gitlin
 
 The same-cache pair had identical first loss (−0.3691132963). The second losses were 0.2638924718 and 0.2638924420. Maximum absolute weight difference was 3.815e−6 after each step. Migration drift was within these BF16 repeat controls. The measured fixed inputs exercise a smaller qualification model. The [4B context tests](long-context-results.md) use separate controls for the new training path.
 
-The mounted runtime check verified all reviewed Slime file hashes and the installed compiled packages. The packed 256-wide BF16 attention forward and backward passed on GB10 with the optional Megatron Bridge import blocked. The candidate repeat also ran with the legacy Bridge package directory hidden. The Bake plan resolves the original Megatron revision on Linux ARM64. A cold rebuild from the new archive remains a separate release check.
+The mounted runtime check verified all reviewed Slime file hashes and the installed compiled packages. The packed 256-wide BF16 attention forward and backward passed on GB10 with the optional Megatron Bridge import blocked. The candidate repeat also ran with the legacy Bridge package directory hidden. The v0.2.0 release check rebuilt the ARM64 trainer from a clean checkout with an empty BuildKit builder. It preserved Megatron 1dcf0da and passed the GB10 packed attention forward and backward check and the FLA gated normalization checks. [Build and verify the image](../release/runtime/README.md)
 
 ## Live checks of the migrated stack
 

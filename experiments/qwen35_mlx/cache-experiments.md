@@ -54,7 +54,7 @@ The pinned Triton decode implementation can choose how to split the KV reduction
 
 ### Paired Spark replay at wider concurrency
 
-We ran a separate serving replay on both Sparks, reversing the order within each pair of configurations. Each pass used eight distinct held-out ALFWorld prompts × eight trajectories, 192 requests and 16,192 generated tokens. Slots refilled per trajectory. Each server used automatic cache sizing, 512-token prefill blocks and one request per prefill batch. The diagnostic widened both the serving limit and the single padded CUDA graph to the listed width. The guarded training recipe remains at 16.
+We ran a separate serving replay on both Sparks, reversing the order within each pair of configurations. Each pass used eight distinct held-out ALFWorld prompts × eight trajectories, 192 requests and 16,192 generated tokens. Slots refilled per trajectory. Each server used automatic cache sizing, 512-token prefill blocks and one request per prefill batch. The diagnostic widened both the serving limit and the single padded CUDA graph to the listed width. The training checks in this experiment used 16 slots. The [Spark controller](spark-disk-phases.md) now supports 16 or 32. The 48-slot configuration was diagnostic only.
 
 These are means per Spark, one pass per machine per cell. The last column averages the two machines' median request latencies in the primed pass. The other columns measure aggregate generated tokens per second.
 
@@ -65,7 +65,7 @@ These are means per Spark, one pass per machine per cell. The last column averag
 | 32, fixed at 8 | 222.4 | 235.7 | 9.00 s |
 | 48, fixed at 8 | 228.7 | 243.0 | 11.20 s |
 
-Both machines reached each configured concurrency. The input-token hit rate was 80.10% starting empty and 83.34% primed at every width. No request was retracted or retried. At 16, the difference between split policies was under 0.4% in either condition. Moving to 32 with fixed splits gained about 27% throughput. The additional gain at 48 was about 3%, with higher latency. These are serving results on a fixed-length replay. Memory headroom alongside a resident learner and wall time for a full training batch at the wider limits still need validation.
+Both machines reached each configured concurrency. The input-token hit rate was 80.10% starting empty and 83.34% primed at every width. No request was retracted or retried. At 16, the difference between split policies was under 0.4% in either condition. Moving to 32 with fixed splits gained about 27% throughput. The additional gain at 48 was about 3%, with higher latency. These are serving results on a fixed-length replay. These measurements exclude learner memory, optimizer swaps and the stragglers in a full training batch.
 
 The [pinned Triton backend](https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/layers/attention/triton_backend.py#L182-L232) can divide a request's history into a different number of partial reductions depending on the other requests. Floating-point rounding depends on how those partial results are merged. The [upstream deterministic backend](https://github.com/sgl-project/sglang/pull/10694) also addresses this problem using a per-length rule. Here we only set the static-split environment variable.
 

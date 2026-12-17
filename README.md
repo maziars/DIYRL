@@ -22,10 +22,10 @@ A single Spark can run the full recipe on its own. To match the network setup we
 
 ## First run
 
-Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. The v0.1.0 source build took **43 min 24 s** on our Spark with an empty BuildKit cache. The locally loaded trainer image was **26.6 GiB**. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
+Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. The v0.2.0 trainer took **41 min 07 s** to build and load on a Spark with an empty BuildKit cache. Docker reported **26.7 GiB** for the image. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
 
 ```bash
-git clone --branch v0.1.0 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
+git clone --branch v0.2.0 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
 cd DIYRL
 export BUILDX_BUILDER=diyrl-build
 docker buildx inspect "$BUILDX_BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDX_BUILDER" --driver docker-container
@@ -47,7 +47,7 @@ Omit `--run` to preview the trainer command. Inside a container launched by `rl-
 
 On success, `train/latest_checkpointed_iteration.txt` contains `2`. The sampled trajectories are in `rollouts/`, and `policies/rollout-2/` contains the HF export for inference. To continue learning, pass the complete native `train/` directory to `--resume-from` and choose a fresh output directory. A two-rank checkpoint needs shards from both Sparks. The 4B recipes also restore the saved prompt position. [Resume command](recipes/README.md#inspect-and-resume)
 
-The release checks exercise both a fresh start from the public BF16 model and a continuation from an optimizer checkpoint on shared storage. The release notes give the measured build time, the exact trainer image ID and the results for one and two Sparks. [Source-build results](https://github.com/maziars/DIYRL/releases/tag/v0.1.0) · [How resume is checked](docs/qualification.md#clean-install-and-optimizer-resume)
+The release checks exercise both a fresh start from the public BF16 model and a continuation from an optimizer checkpoint on shared storage. The release notes give the measured build time, the exact trainer image ID and the results for one and two Sparks. [Source-build results](https://github.com/maziars/DIYRL/releases/tag/v0.2.0) · [How resume is checked](docs/qualification.md#clean-install-and-optimizer-resume)
 
 ## The full 4B recipe
 
@@ -63,7 +63,7 @@ The hybrid-attention Qwen3.5-4B uses the same placement choices with a guarded C
 
 Dressage supplies the agent loop, reward, and token-in/token-out bookkeeping. SGLang serves tokens on CUDA and Apple Silicon. Slime and Megatron run the learner. DIYRL routes generation, leases remote environments, verifies policy updates and saves the state needed to resume. [Changing a model, task, or reward](docs/customizing.md)
 
-For long trajectories on two Sparks, see [static context parallelism for Qwen3.5-4B](docs/long-context.md). It covers prepared full-parameter SFT, replayed RL updates and the opt-in ALFWorld learner. This feature requires the current checkout and its [upstream pins](docs/upstream.md). The stable v0.1.0 tag in the quickstart predates it. [Two-Spark measurements](docs/long-context-results.md#performance-and-memory)
+For long trajectories on two Sparks, see [static context parallelism for Qwen3.5-4B](docs/long-context.md). It covers prepared full-parameter SFT, replayed RL updates and the opt-in ALFWorld learner. The v0.2.0 checkout pins [upstream Slime and Dressage](docs/upstream.md). You can enable CP=2 for long sequences while keeping the default data-parallel layout for shorter jobs. [Two-Spark measurements](docs/long-context-results.md#performance-and-memory)
 
 ## What has been measured
 
@@ -80,7 +80,7 @@ Qwen3-4B-Instruct-2507 trained on ALFWorld for **134 optimizer updates** on two 
 
 These percentages describe one continuing policy on successive training batches. The original W&B dashboards require project access. Every plotted value and its reward definition are public here. [View the per-update rewards (JSON)](docs/training-history.json)
 
-All four Qwen3 starter placements completed two optimizer updates and saved checkpoint 2. In the two-Spark smoke, each Spark generated eight replies per update and both trained. With one Spark and a Studio, each generated eight replies for the first update. The Studio finished the second batch during lookahead. After publishing the policy, the learner waited under 0.01 seconds to retrieve that batch. [Per-starter hardware results](docs/qualification.md#release-candidate-hardware)
+The v0.2.0 checks ran Qwen3 on one and two Sparks, saved checkpoint 2, then resumed each run with a Studio through checkpoint 4. Both resumes matched all 398 policy tensors. In each run the Studio finished the fourth rollout batch while the Sparks trained on the third. These short games had zero policy-gradient loss. [Hardware results and limits](docs/qualification.md#v020-trainer-and-resume-checks)
 
 Two Sparks trained Qwen3.5-4B for two synchronous updates using their own generators. A new job restored checkpoint 2 from shared storage, matched all 426 actor tensors, and trained update 3. Adding a Studio to the two-Spark setup gave it 16 of 30 turns over the same two fresh batches, with an in-place weight refresh. Rollout collection took 24.6 / 24.7 seconds on the Sparks and 24.8 / 17.4 seconds with the Studio. Each batch had four trajectories. [Matched settings, times and hardware evidence](docs/qualification.md#two-sparks-with-or-without-a-studio-generator)
 
