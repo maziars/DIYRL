@@ -151,3 +151,55 @@ class TrainingBoundaryTests(unittest.TestCase):
             joint.enter_training_after_drain(actor, 1, Mock())
         actor.phaseswap_reload.assert_not_called()
         self.assertEqual(pool.target, FIRST)
+
+    def test_mixed_lifecycles_fail_before_first_publication(self):
+        pool = SparkDiskPool({"a": "http://a", "b": "http://b"}, Path("token"), 10)
+
+        def status(request):
+            self.assertEqual((request.method, request.url.path), ("GET", "/status"))
+            return httpx.Response(200, json=dict(worker_id=request.url.host, state="released",
+                child_pid=None, version=None, in_flight=0, keep_alive=request.url.host == "a"))
+
+        with patch("diyrl.generation.spark_disk_pool.worker_client",
+                   lambda url, _: httpx.Client(base_url=url, transport=httpx.MockTransport(status))):
+            with self.assertRaisesRegex(RuntimeError, "same engine lifecycle"):
+                pool.require_idle()
+        self.assertIsNone(pool.target)
+
+    def test_terminal_close_stops_parked_engines_on_both_schedules(self):
+        for asynchronous in (False, True):
+            with self.subTest(asynchronous=asynchronous):
+                pool = Mock(origins={"a": "http://a"}, target=None, parked=FIRST, keep_alive=True)
+                pool.release.return_value = {
+                    "a": dict(worker_id="a", state="released", child_pid=None, after={"serving_process_count": 0})
+                }
+                routing, record, actor = Mock(), Mock(), Mock()
+                joint = JointPhaseSwap(pool, routing, "studio", "http://studio", 16, 16, verify_serving_profile=Mock())
+                joint.close(completed_actor=actor, rollout_id=1, record=record, asynchronous=asynchronous)
+                pool.release.assert_called_once_with()
+                actor.phaseswap_reload.assert_not_called()
+                routing.close.assert_called_once_with()
+                self.assertEqual(record.call_args.args[0], "spark_process_release")
+                self.assertTrue(record.call_args.kwargs["terminal"])
+
+    def test_failed_partial_wake_only_releases_owned_versions(self):
+        pool = SparkDiskPool({"a": "http://a", "b": "http://b"}, Path("token"), 10)
+        pool.keep_alive, pool.target, pool.parked = True, NEXT, FIRST
+        attempts = {"a": [], "b": []}
+
+        def release(request):
+            host = request.url.host
+            self.assertEqual(request.url.path, "/release")
+            version = request.url.params["version"]
+            attempts[host].append(version)
+            if host == "b" and version == NEXT:
+                return httpx.Response(409)
+            return httpx.Response(200, json=dict(worker_id=host, state="released",
+                child_pid=None, after={"serving_process_count": 0}))
+
+        with patch("diyrl.generation.spark_disk_pool.worker_client",
+                   lambda url, _: httpx.Client(base_url=url, transport=httpx.MockTransport(release))):
+            pool.close()
+        self.assertEqual(attempts, {"a": [NEXT], "b": [NEXT, FIRST]})
+        self.assertIsNone(pool.target)
+        self.assertIsNone(pool.parked)
