@@ -38,6 +38,36 @@ class GenerationRolloutTest(unittest.TestCase):
         with patch.dict(os.environ, {"DIYRL_SPARK_ADAPTER": "unknown"}, clear=True), self.assertRaises(ValueError):
             uses_spark_disk_workers()
 
+    def test_static_cp_preserves_exhausted_group_without_training_on_it(self):
+        from diyrl.generation.rollout import _convert
+        from diyrl.long_context.packing import Budgets
+
+        status = SimpleNamespace(TRUNCATED="truncated")
+        samples = [
+            SimpleNamespace(
+                index=i, group_index=i//2, rollout_id=i, tokens=[0] if i < 2 else [10, 11],
+                remove_sample=i < 2, status="failed" if i < 2 else "completed", Status=status,
+                response_length=int(i >= 2), loss_mask=[] if i < 2 else [1],
+                rollout_log_probs=[] if i < 2 else [-0.1], reward=float(i == 2),
+                metadata={"instance_id": str(i//2), "parent_traj_id": str(i)},
+                train_metadata=None, teacher_log_probs=None, multimodal_train_inputs=None,
+                rollout_routed_experts=None,
+            ) for i in range(4)
+        ]
+        args = SimpleNamespace(diyrl_static_context=True, diyrl_budgets=Budgets(),
+                               advantage_estimator="grpo", global_batch_size=4)
+        with patch.dict(os.environ, DIYRL_MODEL="qwen3.5-4B"):
+            data = _convert(args, samples)
+            self.assertEqual(data["rollout_ids"], [0, 1, 2, 3])
+            self.assertEqual(data["rewards"], [0, 0, .5, -.5])
+            self.assertEqual(data["rollout_mask_sums"], [0, 0, .5, .5])
+            self.assertEqual([sum(m) for m in data["loss_masks"]], [0, 0, 1, 1])
+            self.assertEqual(data["rollout_log_probs"][0], [0.] * 254)
+            self.assertEqual(samples[0].tokens, [0])
+            samples[0].remove_sample = False
+            with self.assertRaisesRegex(ValueError, "received 1"):
+                _convert(args, samples)
+
     def test_policy_check_uses_only_loss_bearing_tokens(self):
         sample = SimpleNamespace(
             tokens=[10, 11, 12], response_length=2, loss_mask=[0, 1],

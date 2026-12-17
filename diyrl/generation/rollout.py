@@ -174,5 +174,12 @@ def _convert(args, samples):
     if getattr(args, "diyrl_static_context", False):
         from diyrl.long_context.online import align
 
+        # Dressage represents an exhausted text-only retry as [0] with
+        # no response. Keep the masked group member, giving CP a shiftable
+        # row without changing the source rollout or its reward statistics.
+        for i, sample in enumerate(samples):
+            if (sample.remove_sample and data["tokens"][i] == [0]
+                    and data["response_lengths"][i] == 0):
+                data["tokens"][i] = [0, 0]
         return align(args, data)
     return data
