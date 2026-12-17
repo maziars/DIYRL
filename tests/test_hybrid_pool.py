@@ -83,28 +83,86 @@ class HybridPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.call_args.args[0], "http://127.0.0.1:38000")
         self.assertFalse(app.call_args.kwargs["partial_rollout"])
 
-    async def test_uncertain_generation_logs_transport_type_and_closes_cohort_without_retry(self):
-        calls = []
-
-        def dispatch(request):
-            calls.append(request.url.path.rsplit("/", 1)[-1])
-            if calls[-1] == "generate":
-                raise httpx.RemoteProtocolError("peer disconnected", request=request)
-            return httpx.Response(409)
-
+    def active_spark(self, dispatch):
         pool = HybridRouterClient(None, "test", cohort_origins={"spark": DISK_ORIGINS["spark"]},
                                   transport=httpx.MockTransport(dispatch))
         self.addAsyncCleanup(pool.close)
         pool.open_cohort(Cohort(version=NEW, manifest_sha256="a"*64, workers={"spark": disk_worker("spark", NEW)}))
         pool.register("episode", RolloutTarget(run=RUN, rollout_id=42, max_lag=0))
-        with self.assertLogs("diyrl.generation.hybrid_pool", "ERROR") as messages:
-            with self.assertRaises(httpx.RemoteProtocolError):
-                await pool.generate([3], {"max_new_tokens": 1}, routing_key="episode", request_id="turn")
-        self.assertIn("RemoteProtocolError", messages.output[0])
-        self.assertEqual(calls, ["generate", "abort_request"])
+        return pool
+
+    async def test_pre_dispatch_timeout_retries_same_turn_once_on_the_same_lease(self):
+        calls = []
+
+        def dispatch(request):
+            calls.append((request.url, request.content))
+            self.assertEqual(pool.workers["spark"].reserved, 1)
+            if len(calls) == 1:
+                raise httpx.ConnectTimeout("connect", request=request)
+            return output(NEW)
+
+        pool = self.active_spark(dispatch)
+        with self.assertLogs("diyrl.generation.hybrid_pool", "WARNING"):
+            reply = await pool.generate([3], {"max_new_tokens": 1}, routing_key="episode", request_id="turn")
+        self.assertEqual(reply.output_ids, [17])
+        self.assertEqual(calls, [calls[0], calls[0]])
+        self.assertEqual(json.loads(calls[0][1])["rid"], "turn")
+        receipt = await pool.drop("episode", finish=True)
+        self.assertEqual(len(receipt["turns"]), 1)
+        self.assertEqual(pool.workers["spark"].reserved, 0)
+        self.assertIsNotNone(pool.cohort)
+
+    async def test_persistent_connection_error_stops_after_two_attempts_without_native_abort(self):
+        calls = []
+
+        def dispatch(request):
+            calls.append(request.url.path.rsplit("/", 1)[-1])
+            raise httpx.ConnectError("offline", request=request)
+
+        pool = self.active_spark(dispatch)
+        with self.assertLogs("diyrl.generation.hybrid_pool", "ERROR"), self.assertRaises(httpx.ConnectError):
+            await pool.generate([3], {}, routing_key="episode", request_id="turn")
+        self.assertEqual(calls, ["generate", "generate"])
         self.assertIsNone(pool.cohort)
-        self.assertTrue(pool.workers["spark"].failed)
         await pool.drop("episode")
+        self.assertEqual(pool.workers["spark"].reserved, 0)
+
+    async def test_abort_during_connect_prevents_redispatch(self):
+        calls = []
+
+        async def dispatch(request):
+            calls.append(request.url.path.rsplit("/", 1)[-1])
+            if calls[-1] == "generate":
+                await pool.abort_request("turn", routing_key="episode")
+                raise httpx.ConnectTimeout("connect", request=request)
+            return httpx.Response(200)
+
+        pool = self.active_spark(dispatch)
+        with self.assertLogs("diyrl.generation.hybrid_pool", "ERROR"), self.assertRaises(httpx.ConnectTimeout):
+            await pool.generate([3], {}, routing_key="episode", request_id="turn")
+        self.assertEqual(calls, ["generate", "abort_request"])
+        await pool.drop("episode")
+
+    async def test_uncertain_generation_logs_transport_type_and_closes_cohort_without_retry(self):
+        for error in (httpx.RemoteProtocolError, httpx.ReadTimeout, httpx.WriteTimeout):
+            with self.subTest(error=error):
+                calls = []
+
+                def dispatch(request):
+                    calls.append(request.url.path.rsplit("/", 1)[-1])
+                    if calls[-1] == "generate":
+                        raise error("uncertain completion", request=request)
+                    return httpx.Response(409)
+
+                pool = self.active_spark(dispatch)
+                with self.assertLogs("diyrl.generation.hybrid_pool", "ERROR") as messages:
+                    with self.assertRaises(error):
+                        await pool.generate([3], {"max_new_tokens": 1}, routing_key="episode", request_id="turn")
+                self.assertIn(error.__name__, messages.output[0])
+                self.assertEqual(calls, ["generate", "abort_request"])
+                self.assertIsNone(pool.cohort)
+                self.assertTrue(pool.workers["spark"].failed)
+                await pool.drop("episode")
 
     async def test_cuda_only_sync_checks_versions_and_limits_on_each_transport(self):
         origins = {"a": "http://a.test", "b": "http://b.test"}

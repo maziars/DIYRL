@@ -91,6 +91,7 @@ class Episode:
     deadline: float
     worker: Worker | None = None
     request_id: str | None = None
+    abort_requested: bool = False
     releasing: asyncio.Task | None = None
     closing: bool = False
     turns: list[dict] = field(default_factory=list)
@@ -404,10 +405,22 @@ class HybridRouterClient(GB10RouterClient):
             if budget != requested:
                 sampling_params = {**sampling_params, "max_new_tokens": budget}
             client, endpoint = self._endpoint(routing_key, worker)
-            reply = await GB10RouterClient.generate(
-                client, input_ids, sampling_params, worker_url=endpoint,
-                routing_key=routing_key, request_id=request_id, **kwargs,
-            )
+            # A failed connection has sent no HTTP request. Keep the same lease,
+            # endpoint and request ID for one retry. Never replay a write or read
+            # failure: the model may already have sampled the turn.
+            for attempt in range(2):
+                try:
+                    reply = await GB10RouterClient.generate(
+                        client, input_ids, sampling_params, worker_url=endpoint,
+                        routing_key=routing_key, request_id=request_id, **kwargs,
+                    )
+                    break
+                except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+                    if (attempt or not worker.accepting or episode.closing or episode.abort_requested
+                            or monotonic() >= episode.deadline):
+                        raise
+                    logger.warning("Retrying connection to hybrid worker %s before dispatch (%s)",
+                                   worker.worker_id, type(exc).__name__)
             ready = worker.ready
             if (reply.weight_version != ready.native_version or not reply.output_versions
                     or any(version != ready.native_version for version in reply.output_versions)):
@@ -425,6 +438,10 @@ class HybridRouterClient(GB10RouterClient):
                 "cached_tokens": reply.meta_info.get("cached_tokens"),
             })
             return reply
+        except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+            if worker is not None:
+                self._fault(worker, f"could not connect to generation worker ({type(exc).__name__})")
+            raise
         except httpx.DecodingError:
             if worker is not None:
                 self._fault(worker, "native response did not contain aligned token metadata")
@@ -437,6 +454,7 @@ class HybridRouterClient(GB10RouterClient):
             raise
         finally:
             episode.request_id = None
+            episode.abort_requested = False
             if episode.closing or worker is None or not worker.accepting:
                 self._start_release(routing_key, episode)
             if episode.closing and episode.worker is None:
@@ -453,6 +471,7 @@ class HybridRouterClient(GB10RouterClient):
             raise ValueError("Hybrid generation aborts requests by trajectory and request ID")
         episode = self.episodes.get(routing_key)
         if episode and episode.worker and episode.request_id == request_id:
+            episode.abort_requested = True
             await self._abort_native(routing_key, episode.worker, request_id)
         return {"success": True, "rid": request_id, "request_id": request_id}
 
