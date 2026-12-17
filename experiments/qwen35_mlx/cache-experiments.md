@@ -96,7 +96,55 @@ We also tried a simpler server implementation. It kept the existing last eligibl
 
 All 42 verified restores matched cold inference on four greedy IDs and their selected and queried logprobs. We checked seven interior prefix lengths per target, with targets of 4,097, 8,193 and 12,225 tokens offered alone and with 15 peers. The six cold controls also matched the original 512-step server. A separate producer crossing 1,024 during decode exposed only the 512-token prefill hit. Prefilling the same history exposed a 1,024-token hit. Both consumers matched cold.
 
-On the four-group Studio replay, the existing setup produced 347.0 / 383.6 generated tokens per second empty / primed. The prototype produced 346.2 / 383.6 with identical uncached token counts. One pass per configuration shows no clear throughput benefit. Keep the simpler 512-step profile. These experiments do not test retaining every intermediate state, pressure-driven eviction, longer histories or hot reload with the prototype.
+The initial four-group Studio replay measured 347.0 / 383.6 generated tokens per second empty / primed for the existing setup and 346.2 / 383.6 for the prototype. Those figures describe the whole replay. They tell us little about long prefill performance.
+
+### Isolating prefill from decode
+
+We then traced the actual input length at each model call in SGLang. With a 512-token cache grid, the 12,225-token cold prompt took 23 forwards of 512 and a tail of 449 on the existing profile. The prototype took 4,096 + 4,096 + 3,584 + 449. It still ended a forward at the last eligible snapshot. This grid is the spacing between eligible input positions, independent of the total memory reserved for cache.
+
+The table gives median wall time in seconds for an empty-cache request generating **one token** with logprobs. Within each grid we rotated the order of the three schedules on one warmed-up server and flushed the cache between requests. Each 12,225-token cell had five trials. The other cells had three. The 32,769-token timing input repeated a recorded history. It was not a separate agent trajectory.
+
+| Maximum forward / grid | Computation inside a forward | 4,097 | 12,225 | 32,769 |
+| --- | --- | ---: | ---: | ---: |
+| 512 / 512 | Existing profile | 0.401 | 1.224 | 3.840 |
+| 4,096 / 512 | Unrestricted, inconsistent | 0.364 | 1.103 | 3.394 |
+| 4,096 / 512 | Five projections tiled at 512 | 0.408 | 1.232 | 3.766 |
+| 256 / 256 | Existing profile at 256 | 0.513 | 1.581 | 5.212 |
+| 4,096 / 256 | Five projections tiled at 256, inconsistent | 0.463 | 1.407 | 4.197 |
+| 4,096 / 256 | Also tile attention at 256 | 0.469 | 1.475 | 4.852 |
+
+The unrestricted 4,096 / 512 schedule cut latency 9–12% but changed the first greedy token on the 4,097-token input relative to 512 / 512. On the 12,225-token prompt, the 121 ms saving disappeared when the five projections were executed in 512-row tiles. Timing only the complete non-final forwards through MLX evaluation gave 10,240 input tokens/s for the original, 11,454 unrestricted and 10,171 with tiles. The last partial forward, token selection and HTTP round trip are included only in the wall-time table.
+
+### Checking the replay in both orders
+
+We switched between the original 512 / 512 and guarded 4,096 / 512 schedules in the same server, flushing between passes. Both runs used 16 slots, 32 trajectories and 96 requests per pass. We fixed initial prompts, observation suffixes, input and output lengths and checked the aggregate cache work. The sampled actions varied even when repeating the same configuration with the same requested seeds. Use the separate greedy tests for numerical comparisons.
+
+| Generated tokens/s | Existing 512 / 512 | Guarded 4,096 / 512 |
+| --- | ---: | ---: |
+| Empty start, existing first | 346.0 | 346.5 |
+| Empty start, prototype first | 347.0 | 346.3 |
+| Primed | 383.8 | 383.5 |
+
+On each empty start, only nine requests used a forward above 512 in the prototype, and only one forward reached 4,096. Total forward calls fell from 193 to 156. Once primed, neither schedule ran a forward above 512 and both used 146 calls. The 512-token grid had already removed most of the prefill work that could benefit from a larger forward.
+
+### Can the Studio reuse multiples of 256?
+
+With 256-row projection tiles alone, four of 12 verified restores changed scores and one changed greedy IDs. The maximum matching selected-token gap was 0.5311 nats. On a 256-token suffix, the first difference measured in the first full-attention layer was at the input to its output projection. Further tiling the query or output projection did not resolve it.
+
+The successful diagnostic split full attention into groups of 256 consecutive query positions. Each group attended to the keys and values through its own end position, with a causal mask. This kept the attention shapes consistent when removing a cached prefix. All 33 verified warm restores matched cold on four greedy IDs and their selected and queried scores, including 20 hits between the 512-token boundaries. We tested 4,097 and 12,225 input tokens, alone or offered with 15 peers. The separate producer crossing a checkpoint during decode matched cold as well.
+
+Each grid was checked against its own cold path. On the 4,097-token cold prompt, the guarded 256 and 512 configurations produced different first greedy tokens, IDs 248046 and 498 respectively. On the 12,225-token prompt, both produced the same four IDs with different scores. Keep the serving configuration fixed when comparing cache hits against misses.
+
+On a 12,225-token consumer after a 12,080-token producer, the finer grid reused 12,032 instead of 11,776 tokens. The median time to return one token fell from 82.6 to 65.6 ms over three trials each. The benefit depended on how often the extra 256 tokens could be reused.
+
+| Guarded 4,096-token forwards | Empty start, 512 grid | Empty start, 256 grid | Primed, 512 grid | Primed, 256 grid |
+| --- | ---: | ---: | ---: | ---: |
+| Uncached input tokens | 72,427 | 67,819 | 48,363 | 42,219 |
+| Input token hit rate | 81.76% | 82.92% | 87.82% | 89.37% |
+| Forward calls | 156 | 173 | 146 | 164 |
+| Generated tokens/s | 345.8 | 336.6 | 382.1 | 379.6 |
+
+Each cell is one four-group replay with the same 8,096 generated tokens by count. The finer grid saved 12.7% of uncached input work in the primed pass by token count, but increased the number of forward calls and required more attention tiles. A small single-pass difference in generated throughput is insufficient evidence of a sustained slowdown. Keep 512 / 512 as the default for this workload. The prototypes do not test retaining every intermediate state, pressure-driven eviction or hot reload.
 
 ## Keeping the Spark engines resident
 
