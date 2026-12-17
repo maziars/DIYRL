@@ -413,7 +413,11 @@ class MacSGLang:
                     raise ValueError("Native generation did not finish normally")
             return data
         except (httpx.HTTPError, KeyError, ValueError, TypeError, OverflowError) as exc:
-            if isinstance(exc, httpx.TransportError):
+            # A failure to acquire or open a connection cannot have allocated
+            # native KV. Only an uncertain dispatch needs an abort and a hold.
+            if isinstance(exc, httpx.TransportError) and not isinstance(
+                exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+            ):
                 await self._abort_failed_request(version, payload)
             logger.warning("SGLang generation failed for %s: %s", version, exc)
             raise HTTPException(502, "SGLang failed to return verified generation metadata") from exc

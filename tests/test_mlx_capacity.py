@@ -68,6 +68,26 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException):
                 await run(invalid)
 
+    async def test_failed_connection_does_not_consume_private_cache(self):
+        with TemporaryDirectory() as tmp:
+            w = MacSGLang(CheckpointCache(Path(tmp)), Path("python"), 1, 8192, 1, qwen35_prefill_block=512)
+            await w.http.aclose()
+            w.process = SimpleNamespace(returncode=None)
+            w.active = SimpleNamespace(version="policy")
+            w.admission = Admission(Capacity(8192, 8192), 1, 8185, 8190)
+            w.url = "http://native"
+            for failure in (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                def refuse(request, error=failure):
+                    self.assertEqual(request.url.path, "/generate")
+                    raise error("test connection failure")
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as w.http:
+                    with self.assertRaises(HTTPException) as caught:
+                        await w.generate("policy", turn("retry", 8190))
+                    self.assertEqual(caught.exception.status_code, 502)
+                    self.assertFalse(w.admission.unconfirmed)
+                    self.assertTrue(w.idle.is_set())
+
     async def test_timeout_retains_only_dispatched_work_and_counts_queue_toward_drain(self):
         with TemporaryDirectory() as tmp:
             w = MacSGLang(CheckpointCache(Path(tmp)), Path("python"), 2, 8192, .1, qwen35_prefill_block=512)
