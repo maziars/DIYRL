@@ -31,7 +31,7 @@ To isolate cache restore from prefill splitting, the next diagnostic used 4,096-
 2. Flush, prime exactly the intended prefix, check the native hit count and score the target with that prefix restored.
 3. Flush again and repeat the whole request, forcing the same intermediate cut as the producer. Require zero cached tokens.
 
-The control changes the forward boundaries while removing any state transfer between requests. For example, an 8,193-token cold request uses 4,096 + 4,096 + 1. A producer ending at 4,608 and its consumer use 4,096 + 512 + 3,584 + 1. A change in scores between these paths does not by itself identify a particular kernel or dtype conversion.
+The control changes the forward boundaries while removing any state transfer between requests. For example, an 8,193-token cold request uses 4,096 + 4,096 + 1. For a producer ending at 4,608, MLX used 4,096 + 512 + 3,584 + 1 across the two requests. CUDA used 4,096 + 512 + 3,585. A change in scores between these paths does not by itself identify a particular kernel or dtype conversion.
 
 The targets contained 8,193, 12,225 and 12,289 positions, offered alone and, for the first two lengths, with 15 peers. A producer stopped at 4,096 or 8,192, plus one of 0, 256, 512, 1,024, 2,048, 3,584 or 4,096 positions where the requested grid and target length allowed. Every measured warm hit reached its requested length. The following rows cover hits **inside** a 4,096-token block. CUDA changed only the publication guard. It accepted a 256-token grid, so its 512-aligned subset is included in the first row. MLX ran each grid separately because it also cuts the final forward at the last eligible snapshot.
 
@@ -42,7 +42,7 @@ The targets contained 8,193, 12,225 and 12,289 positions, offered alone and, for
 | Studio, 256 grid | 25/25 | 0/25 | 0.2956 | 7.0078 | 0 |
 | Studio, 512 grid | 18/20 | 0/20 | 0.2956 | 2.8669 | 0 |
 
-All gaps are absolute logprob differences in nats. Every aligned restore matched exactly, eight per configuration. Both exact interior cases on the Studio used a 12,225-token prompt and a hit at 11,776. The cold path on the 512 grid already split at 11,776 to capture its last snapshot. With the 256 grid it split at 12,032 instead.
+Both CUDA greedy changes occurred on the 12,225-token target with a 10,240-token hit, once alone and once with peers. All gaps are absolute logprob differences in nats. Every aligned restore matched exactly, eight per configuration. Both exact interior cases on the Studio used a 12,225-token prompt and a hit at 11,776. The cold path on the 512 grid already split at 11,776 to capture its last snapshot. With the 256 grid it split at 12,032 instead.
 
 The matched empty-cache control reproduced all warm scores and greedy IDs, including the changed ones. This isolates an effect of the forward cuts in these tests. The guard should reuse a state only when its construction and the remaining forward schedule agree with cold prefill. A finer publication interval alone cannot guarantee that property. Keep the training profile at 512 for both intervals.
 

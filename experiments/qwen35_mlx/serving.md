@@ -12,7 +12,7 @@ Each learner Spark providing Qwen3.5 generation uses the guarded 0.5.9 image. Th
 
 A 512-token block specifies how many **input** positions a normal full prefill forward processes. The last forward may be shorter. A reusable checkpoint contains the recurrent state, convolution history and corresponding full-attention KV prefix. A warm request can skip complete forwards. It still processes the uncached suffix and privately decodes the action. The setting does not limit the action length, the number of active trajectories or the size of the overall cache.
 
-In BF16, changing the cuts between forwards can change scores even with the same input IDs. For an 8,193-token prompt, a cold 4,096-token schedule processes 4,096 + 4,096 + 1. Reusing a separately produced 4,608-token prefix can instead give 4,096 + 512 + 3,584 + 1 across producer and consumer. A token count divisible by 512 alone does not make these histories equivalent.
+In BF16, changing the cuts between forwards can change scores even with the same input IDs. For an 8,193-token prompt, a cold 4,096-token schedule processes 4,096 + 4,096 + 1. On MLX, reusing a separately produced 4,608-token prefix can instead give 4,096 + 512 + 3,584 + 1 across producer and consumer. A token count divisible by 512 alone does not make these histories equivalent.
 
 The guarded Spark profile uses one request per prefill batch. Decode runs with a padded CUDA graph of width 16. The trainer's trajectory slots control admission independently. A smaller block can improve reuse while increasing the number of prefill calls. Measure both effects on your workload. [Measured cache and engine checks](cache-experiments.md)
 
