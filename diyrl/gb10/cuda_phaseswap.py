@@ -199,11 +199,6 @@ def _install_scheduler_hooks(*, hybrid=False) -> None:
 
         released = getattr(scheduler, "_diyrl_released", False)
         native = {} if released else get_state(scheduler, request).internal_state
-        # The guarded hybrid runner recreates the attention backend on every
-        # resume. Check the live full-attention implementation after capture.
-        if hybrid and not released:
-            backend = scheduler.tp_worker.model_runner.attn_backend.full_attn_backend
-            native["diyrl_static_kv_splits"] = backend.static_kv_splits
         return GetInternalStateReqOutput(internal_state={
             **native,
             STATE_KEY: {
@@ -229,21 +224,40 @@ def _install_scheduler_hooks(*, hybrid=False) -> None:
     Scheduler.resume_memory_occupation = _resume
 
 
-def _run_scheduler(*args, **kwargs):
-    from sglang.srt.managers.scheduler import run_scheduler_process
+def _run_scheduler(*args, phase_swap=True, **kwargs):
+    from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
 
-    _install_scheduler_hooks(hybrid=os.environ.get("SGLANG_DIYRL_CANONICAL_PREFILL") == "1")
+    hybrid = os.environ.get("SGLANG_DIYRL_CANONICAL_PREFILL") == "1"
+    if phase_swap:
+        _install_scheduler_hooks(hybrid=hybrid)
+    if hybrid:
+        get_state = Scheduler.get_internal_state
+
+        def verified_state(scheduler, request):
+            state = get_state(scheduler, request)
+            if not getattr(scheduler, "_diyrl_released", False):
+                runner = scheduler.tp_worker.model_runner
+                backend = runner.attn_backend.full_attn_backend
+                state.internal_state.update(
+                    diyrl_static_kv_splits=backend.static_kv_splits,
+                    diyrl_max_kv_splits=backend.max_kv_splits,
+                    diyrl_capture_bs=list(runner.graph_runner.capture_bs) if runner.graph_runner else [],
+                )
+            return state
+
+        Scheduler.get_internal_state = verified_state
     run_scheduler_process(*args, **kwargs)
 
 
-def _launch_http(server_args):
+def _launch_http(server_args, *, phase_swap=True):
+    from functools import partial
     from sglang.srt.entrypoints.http_server import launch_server
 
     if "run_scheduler_process_func" not in signature(launch_server).parameters:
         raise RuntimeError("CUDA GB10 phase swap requires SGLang's scheduler launch hook")
     # The HTTP worker in turn starts the scheduler and detokenizer.
     multiprocessing.set_start_method("spawn", force=True)
-    launch_server(server_args, run_scheduler_process_func=_run_scheduler)
+    launch_server(server_args, run_scheduler_process_func=partial(_run_scheduler, phase_swap=phase_swap))
 
 
 def _launch_server_process(server_args):

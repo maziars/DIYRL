@@ -241,11 +241,14 @@ class SparkWorker:
                     if actual != required:
                         raise RuntimeError(f"Native CUDA settings do not match the guarded profile: {actual}")
                     inner, = settings["internal_states"]
+                    if (inner.get("diyrl_static_kv_splits") is not True
+                            or inner.get("diyrl_max_kv_splits") != TRITON_KV_SPLITS
+                            or inner.get("diyrl_capture_bs") != [self.slots]):
+                        raise RuntimeError("Live Triton KV splits or captured CUDA graph width differ from the profile")
+                    actual.update(static_kv_splits=True, max_kv_splits=TRITON_KV_SPLITS,
+                                  captured_widths=inner["diyrl_capture_bs"])
                     if self.keep_alive:
                         phase = native_phase(inner)
-                        if inner.get("diyrl_static_kv_splits") is not True:
-                            raise RuntimeError("The live Triton backend did not enable static KV splits")
-                        actual["static_kv_splits"] = True
                         if previous and (previous["scheduler_pid"] != phase["pid"]
                                          or previous["child_pid"] != self.process.pid):
                             raise RuntimeError("Spark scheduler identity changed during publication")

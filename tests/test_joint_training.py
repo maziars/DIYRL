@@ -256,7 +256,8 @@ class JointDriverTests(unittest.TestCase):
         origins = {n:u for n,u in ORIGINS.items() if n!="studio.local"}
         spark = Mock(origins=origins)
         cuda_profile = {"chunked_prefill_size": 512, "prefill_max_requests": 1,
-                        "enable_deterministic_inference": False, "cuda_graph_bs": [16], "triton_attention_num_kv_splits": 8}
+                        "enable_deterministic_inference": False, "cuda_graph_bs": [16], "triton_attention_num_kv_splits": 8,
+                           "static_kv_splits": True, "max_kv_splits": 8, "captured_widths": [16]}
         def activate_sparks(path, manifest):
             return {name: {"worker_id":name,"url":url,"version":VERSION,"native_version":VERSION,
                            "manifest_sha256":manifest_digest(manifest),"slots":16,"native_settings":dict(cuda_profile),
@@ -299,7 +300,8 @@ class JointDriverTests(unittest.TestCase):
                     self.assertEqual(posts, [])
             for key, wrong in (("chunked_prefill_size", 256), ("prefill_max_requests", 2),
                                ("enable_deterministic_inference", True), ("cuda_graph_bs", [32]),
-                               ("triton_attention_num_kv_splits", 4)):
+                               ("triton_attention_num_kv_splits", 4), ("max_kv_splits", 16),
+                               ("static_kv_splits", False), ("static_kv_splits", None), ("captured_widths", [8])):
                 with self.subTest(key=key, value=wrong), patch.dict(cuda_profile, {key: wrong}):
                     with self.assertRaisesRegex(RuntimeError, "standard CUDA prefill"):
                         joint.activate(actor,client,root,VERSION,1000,60,10,Mock())

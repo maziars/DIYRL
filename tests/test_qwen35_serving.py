@@ -70,7 +70,7 @@ class ServingProfileTests(unittest.TestCase):
         with (patch.dict(sys.modules, modules), patch.dict(os.environ), patch.object(sys, "argv", args),
               patch("diyrl.generation.qwen35_serving.check_model"),
               patch("diyrl.generation.qwen35_serving.version", return_value="0.5.9"),
-              patch.object(os, "execv") as launch):
+              patch("diyrl.generation.qwen35_serving._launch_standard") as launch):
             error = StringIO()
             with redirect_stderr(error), self.assertRaises(SystemExit) as failed:
                 main()
@@ -95,9 +95,9 @@ class ServingProfileTests(unittest.TestCase):
             with (patch.dict(sys.modules, modules), patch.dict(os.environ), patch.object(sys, "argv", args),
                   patch("diyrl.generation.qwen35_serving.check_model"),
                   patch("diyrl.generation.qwen35_serving.version", return_value="0.5.9"),
-                  patch.object(os, "execv") as launch):
+                  patch("diyrl.generation.qwen35_serving._launch_standard") as launch):
                 main()
-                return launch.call_args.args[1]
+                return launch.call_args.args[0]
 
         explicit = command("80000")
         self.assertEqual(explicit[explicit.index("--max-total-tokens") + 1], "80000")

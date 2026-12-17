@@ -65,7 +65,8 @@ class ResidentWorkerTests(unittest.IsolatedAsyncioTestCase):
                 weight_loader_disable_mmap=True, chunked_prefill_size=512, prefill_max_requests=1,
                 mamba_scheduler_strategy="no_buffer", enable_multimodal=False, context_length=4096,
                 triton_attention_num_kv_splits=8, max_total_tokens=80000,
-                internal_states=[{STATE_KEY: phase, "diyrl_static_kv_splits": True, "effective_max_running_requests_per_dp": 16,
+                internal_states=[{STATE_KEY: phase, "diyrl_static_kv_splits": True, "diyrl_capture_bs": [16],
+                                  "diyrl_max_kv_splits": 8, "effective_max_running_requests_per_dp": 16,
                                                        "memory_usage": {"token_capacity": 80000}}]))
         if path == "/update_weights_from_disk":
             args = json.loads(req.content)

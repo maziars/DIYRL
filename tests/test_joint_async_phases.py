@@ -68,7 +68,8 @@ class AsyncDiskPhasesTest(unittest.TestCase):
                        "max_context_tokens": 1022, "max_input_tokens": 1017, "native_settings": {
                            "chunked_prefill_size": 512, "prefill_max_requests": 1,
                            "enable_deterministic_inference": False, "cuda_graph_bs": [16],
-                           "triton_attention_num_kv_splits": 8}}
+                           "triton_attention_num_kv_splits": 8,
+                           "static_kv_splits": True, "max_kv_splits": 8, "captured_widths": [16]}}
                 for name, origin in self.origins.items()}
 
     def release_sparks(self):

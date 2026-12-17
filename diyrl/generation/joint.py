@@ -42,7 +42,12 @@ class JointPhaseSwap:
         if state["trajectories"] or any(w["accepting"] or w["in_flight"] or w["active_trajectories"]
                                        for w in state["workers"].values()):
             raise RuntimeError("The rollout proxy is already serving a generation cohort")
-        record("cohort_idle", started, rollout_id, workers=self.sparks.require_idle())
+        workers = self.sparks.require_idle()
+        widths = {worker.get("slots") for worker in workers.values()}
+        if len(widths) != 1 or None in widths or min(widths) < self.spark_slots:
+            raise RuntimeError("Use equal native widths on the Sparks and enough slots for the requested traffic")
+        self.spark_width = widths.pop()
+        record("cohort_idle", started, rollout_id, workers=workers)
 
     def _drain_cohort(self):
         drained = self.routing.post("/hybrid/cohort/drain", timeout=1260).raise_for_status().json()

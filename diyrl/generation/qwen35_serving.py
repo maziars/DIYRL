@@ -41,7 +41,10 @@ def verify_serving_profile(backend: str, worker_id: str, receipt: dict) -> None:
         if (settings.get("chunked_prefill_size") != PRODUCTION_PREFILL_BLOCK or settings.get("prefill_max_requests") != 1
                 or settings.get("enable_deterministic_inference") is not False
                 or receipt.get("slots") not in CUDA_WIDTHS or settings.get("cuda_graph_bs") != [receipt["slots"]]
-                or settings.get("triton_attention_num_kv_splits") != TRITON_KV_SPLITS):
+                or settings.get("triton_attention_num_kv_splits") != TRITON_KV_SPLITS
+                or settings.get("static_kv_splits") is not True
+                or settings.get("max_kv_splits") != TRITON_KV_SPLITS
+                or settings.get("captured_widths") != [receipt["slots"]]):
             raise RuntimeError(f"Spark {worker_id} did not verify standard CUDA prefill with one request "
                                f"per {PRODUCTION_PREFILL_BLOCK}-token block")
     else:
@@ -115,7 +118,7 @@ def main():
     check_model(model)
     flags, env = cache_options(args.backend, args.prefill_block, args.slots, cuda_kernels=args.cuda_kernels)
     if args.max_total_tokens is None and args.backend != "cuda":
-        parser.error("Automatic hybrid cache sizing requires CUDA")
+        parser.error("Standalone automatic sizing requires CUDA. Use diyrl.generation.worker for MLX auto admission")
     if args.context_length <= args.prefill_block or (
         args.max_total_tokens is not None and args.max_total_tokens < args.context_length
     ):
@@ -153,21 +156,24 @@ def main():
             "--dtype", "bfloat16", "--context-length", str(args.context_length),
             "--max-running-requests", str(args.slots),
             "--skip-server-warmup", *flags]
+    if args.cuda_kernels == "standard":
+        return _launch_standard(argv[3:], args.keep_sglang_alive)
     if args.keep_sglang_alive:
-        if args.backend != "cuda" or args.cuda_kernels != "standard":
-            parser.error("Persistent Spark engines require the guarded standard CUDA profile")
-        from sglang.srt.server_args import prepare_server_args
-        from sglang.srt.utils import kill_process_tree
-        from diyrl.gb10.cuda_phaseswap import _launch_http
-
-        try:
-            # On GB10, SGLang's read-based loader avoids the very slow path
-            # copying file-backed tensors to CUDA. It reads one HF shard at a time.
-            _launch_http(prepare_server_args([*argv[3:], "--weight-loader-disable-mmap"]))
-        finally:
-            kill_process_tree(os.getpid(), include_parent=False)
-        return
+        parser.error("Persistent Spark engines require the guarded standard CUDA profile")
     os.execv(sys.executable, argv)
+
+
+def _launch_standard(args, keep_alive):
+    from sglang.srt.server_args import prepare_server_args
+    from sglang.srt.utils import kill_process_tree
+    from diyrl.gb10.cuda_phaseswap import _launch_http
+
+    try:
+        if keep_alive:
+            args = [*args, "--weight-loader-disable-mmap"]
+        _launch_http(prepare_server_args(args), phase_swap=keep_alive)
+    finally:
+        kill_process_tree(os.getpid(), include_parent=False)
 
 
 if __name__ == "__main__":
