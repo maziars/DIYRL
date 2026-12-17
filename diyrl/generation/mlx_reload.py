@@ -47,7 +47,7 @@ def _report_plugin(_result, controller, state) -> None:
         hooks = _RECLAIM_HOOKS if scheduler.enable_overlap_mlx else (_SYNC_RECLAIM,)
         state[PLUGIN_NAME] = {
             "live_requests": len(runner._req_caches),
-            "max_total_tokens": runner.pool_size,
+            "max_total_tokens": runner.pool_size, "slots": scheduler.max_running_requests,
             "active_bytes": mx.get_active_memory(), "peak_bytes": mx.get_peak_memory(),
             # SGLang 0.5.23 rejects input length >= max_req_input_len. The scheduler
             # clamps generated tokens to max_req_len - input_len - 1.

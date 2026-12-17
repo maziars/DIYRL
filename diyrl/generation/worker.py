@@ -20,11 +20,11 @@ import uvicorn
 
 from diyrl.mac_metrics import WORKER_FIELDS, sample_host
 
-from . import PROFILE_CONTEXT_LENGTH
+from . import PROFILE_CONTEXT_LENGTH, mlx_capacity
 from .cache_retention import ActivatedPolicyRetention
 from .mlx_reload import BUSY, MODEL_ASSETS, PLUGIN_NAME, REJECTED
 from .protocol import CheckpointFile, Filename, Manifest, Version, file_identity, manifest_digest, validate_generation
-from .qwen35_serving import cache_options, check_model, mlx_decode_width
+from .qwen35_serving import cache_options, check_model, mlx_decode_width, token_budget
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, TrajectoryScheduler
 
 
@@ -111,6 +111,8 @@ class MacSGLang:
             if context_length <= qwen35_prefill_block:
                 raise ValueError("The worker context must exceed one prefill block")
         self.max_total_tokens = max_total_tokens
+        self.capacity: mlx_capacity.Capacity | None = None
+        self.admission: mlx_capacity.Admission | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.scheduler_pid: int | None = None
         self.native_profile: dict[str, int] = {}
@@ -150,13 +152,21 @@ class MacSGLang:
             port = address.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
         path = self.cache.root / manifest.version
+        budget = self.max_total_tokens or manifest.context_length * self.slots
         flags = ["--chunked-prefill-size", str(min(4096, manifest.context_length))]
         env = {**os.environ, "SGLANG_USE_MLX": "1", "SGLANG_PLUGINS": PLUGIN_NAME}
         if self.qwen35_prefill_block is not None:
             check_model(path)
             flags, settings = cache_options("mlx", self.qwen35_prefill_block, self.slots)
             env.update(settings)
-            env.setdefault("SGLANG_MLX_CACHE_LIMIT_GB", "4")
+            recycle = env.setdefault("SGLANG_MLX_CACHE_LIMIT_GB", "4")
+            if self.max_total_tokens is None:
+                capacity = await asyncio.to_thread(
+                    mlx_capacity.profile, self.python, path, manifest.context_length, self.slots, recycle,
+                )
+                self.capacity = capacity
+                budget = capacity.shared
+                logger.info("MLX token budgets for %d slots: %s", self.slots, capacity)
         elif not self.prefix_cache:
             flags.append("--disable-radix-cache")
         with (path / ".sglang.log").open("ab") as log:
@@ -165,7 +175,7 @@ class MacSGLang:
                 "--host", "127.0.0.1", "--port", str(port), "--model-path", str(path),
                 "--weight-version", manifest.version, "--device", "mps", "--dtype", "bfloat16",
                 "--mlx-enable-sampling", "--context-length", str(manifest.context_length),
-                "--max-total-tokens", str(self.max_total_tokens or manifest.context_length * self.slots),
+                "--max-total-tokens", str(budget),
                 "--max-running-requests", str(self.slots),
                 *flags, "--skip-server-warmup",
                 env=env,
@@ -210,18 +220,30 @@ class MacSGLang:
                 "qwen35_prefill_block": plugin["prefill_block"], "decode_width": plugin["decode_width"],
                 "max_input_tokens": max_input, "max_context_tokens": max_context,
             }
+            budget = self.capacity.shared if self.capacity else self.max_total_tokens
+            if budget is None or plugin.get("max_total_tokens") != budget or plugin.get("slots") != self.slots:
+                raise RuntimeError("The native MLX cache capacity differs from the requested plan")
+            self.native_profile["max_total_tokens"] = budget
+            if self.capacity:
+                # Only called on startup or after a verified native drain and cache flush.
+                self.admission = mlx_capacity.Admission(self.capacity, self.slots, max_input, max_context)
+                self.native_profile["active_token_budget"] = self.capacity.private
         return int(plugin["pid"])
 
     async def _probe(self, manifest: Manifest, *, timeout: float) -> None:
+        count = 2 if self.qwen35_prefill_block else 1
         probe = await self.http.post(
             f"{self.url}/generate",
             json={
                 "input_ids": [16, 17],
-                "sampling_params": {"max_new_tokens": 1, "temperature": 1, "top_k": -1, "top_p": 1},
+                "sampling_params": {"max_new_tokens": count, "ignore_eos": True, "temperature": 1, "top_k": -1, "top_p": 1},
                 "return_logprob": True, "return_text_in_logprobs": False, "logprob_start_len": -1,
             }, timeout=timeout,
         )
-        validate_generation(probe.raise_for_status().json(), 2, manifest.version)
+        data = probe.raise_for_status().json()
+        validate_generation(data, 2, manifest.version)
+        if len(data["output_ids"]) != count:
+            raise RuntimeError("The native MLX probe did not complete the requested decode")
 
     async def _reload(self, manifest: Manifest) -> None:
         deadline = monotonic() + self.timeout
@@ -363,6 +385,19 @@ class MacSGLang:
         self.in_flight += 1
         self.idle.clear()
         try:
+            if self.admission:
+                async with asyncio.timeout(self.timeout), self.admission.reserve(payload):
+                    return await self._dispatch(version, payload)
+            return await self._dispatch(version, payload)
+        except TimeoutError as exc:
+            raise HTTPException(504, "MLX generation exceeded its queue and execution deadline") from exc
+        finally:
+            self.in_flight -= 1
+            if not self.in_flight:
+                self.idle.set()
+
+    async def _dispatch(self, version: str, payload: dict) -> dict:
+        try:
             response = await self.http.post(
                 f"{self.url}/generate",
                 json={**payload, "return_logprob": True, "return_text_in_logprobs": False, "logprob_start_len": -1},
@@ -385,20 +420,20 @@ class MacSGLang:
         except asyncio.CancelledError:
             await self._abort_failed_request(version, payload)
             raise
-        finally:
-            self.in_flight -= 1
-            if not self.in_flight:
-                self.idle.set()
 
     async def abort(self, version: str, payload: dict) -> None:
         if self.activation.locked() and not self.in_flight:
             return
         self._require_policy(version)
+        if self.admission and isinstance(payload.get("rid"), str) and self.admission.cancel_waiter(payload["rid"]):
+            return
         response = await self.http.post(f"{self.url}/abort_request", json=payload, timeout=5)
         response.raise_for_status()
 
     async def _abort_failed_request(self, version: str, payload: dict) -> None:
         if rid := payload.get("rid"):
+            if self.admission:
+                self.admission.unconfirmed.add(rid)
             with suppress(HTTPException, httpx.HTTPError):
                 await self.abort(version, {"rid": rid})
 
@@ -434,13 +469,15 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
         return {
             "worker_id": socket.gethostname(),
             **{key: worker.native_profile.get(key) if ready else None
-               for key in ("qwen35_prefill_block", "decode_width", "max_input_tokens", "max_context_tokens")},
+               for key in ("qwen35_prefill_block", "decode_width", "max_input_tokens", "max_context_tokens",
+                           "max_total_tokens", "active_token_budget")},
             "version": worker.active.version if ready else None,
             "manifest_sha256": manifest_digest(worker.active) if ready else None,
             "child_pid": worker.process.pid if ready else None,
             "scheduler_pid": worker.scheduler_pid if ready else None,
             "slots": worker.slots, "context_length": worker.context_length, "in_flight": worker.in_flight,
             "weight_reload": "in_place", "reload_failed": worker.reload_failed,
+            "unconfirmed_requests": len(worker.admission.unconfirmed) if worker.admission else 0,
             "active_trajectories": worker.trajectories.occupied,
             "generation_timeout": worker.timeout, "trajectory_timeout": worker.trajectories.timeout,
             "trajectory_activation_timeout": worker.trajectories.timeout + 3 * worker.timeout + 60,
@@ -519,7 +556,8 @@ def main() -> None:
     parser.add_argument("--context-length", type=int, default=PROFILE_CONTEXT_LENGTH)
     parser.add_argument("--enable-prefix-cache", action="store_true")
     parser.add_argument("--qwen35-prefill-block", type=int, help="Enable the patched Qwen3.5 hybrid prefix cache at this block size")
-    parser.add_argument("--max-total-tokens", type=int)
+    parser.add_argument("--max-total-tokens", type=token_budget,
+                        help="Shared KV pool. Default auto sizes Qwen3.5 and gates private KV, dense models use slots × context.")
     parser.add_argument("--timeout", type=float, default=150)
     parser.add_argument("--trajectory-timeout", type=float, default=TRAJECTORY_TIMEOUT)
     args = parser.parse_args()

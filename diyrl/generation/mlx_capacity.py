@@ -1,0 +1,128 @@
+"""Capacity and request admission for the pinned BF16 Qwen3.5-4B MLX runner."""
+
+import asyncio
+import json
+import subprocess
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastapi import HTTPException
+
+_GIB = 1 << 30
+# K and V in eight full-attention layers. The other 24 layers each hold
+# a live FP32 recurrent state and BF16 short-convolution history.
+_KV_BYTES = 8 * 2 * 4 * 256 * 2
+_STATE_BYTES = 24 * (32 * 128 * 128 * 4 + 3 * (2 * 16 + 32) * 128 * 2)
+_LAYOUT = {
+    "num_hidden_layers": 32, "full_attention_interval": 4, "num_key_value_heads": 4, "head_dim": 256,
+    "linear_num_value_heads": 32, "linear_num_key_heads": 16, "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+}
+
+
+def private_tokens(length: int) -> int:
+    """ContiguousAttentionKVCache starts at 4096 and doubles on overflow, even for shared prefixes."""
+    return max(4096, 1 << (length - 1).bit_length())
+
+
+@dataclass(frozen=True)
+class Capacity:
+    shared: int
+    private: int
+
+
+def plan(*, available: int, metal: int, weights: int, recycle: int, context: int, slots: int) -> Capacity:
+    """Estimate once at startup. Leave a quarter for the OS, other allocations and temporary activations."""
+    if min(available, metal, weights, context, slots) <= 0 or recycle < 0:
+        raise ValueError("Invalid MLX memory or model size")
+    # Reserve two model copies for in-place refresh. At most four native
+    # auxiliary slots and a private live state per concurrent request.
+    remaining = min(available, metal) * 3 // 4 - 2 * weights - recycle - slots * 5 * _STATE_BYTES
+    # Shared KV, private KV, transient radix writes and contiguous-cache growth.
+    positions = remaining // (4 * _KV_BYTES)
+    shared = min(context * slots, positions // 512 * 512)
+    if shared < context or positions < private_tokens(context):
+        raise ValueError("Insufficient MLX memory for one full context. Free memory or reduce context length or slots.")
+    return Capacity(shared, min(positions, slots * private_tokens(context)))
+
+
+def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str) -> Capacity:
+    """Query Metal in the serving environment, which may differ from the controller's environment."""
+    config = json.loads((path / "config.json").read_text())
+    text = config.get("text_config", config)
+    if any(text.get(k) != v for k, v in _LAYOUT.items()) or (
+        "layer_types" in text and text["layer_types"] != (["linear_attention"] * 3 + ["full_attention"]) * 8
+    ):
+        raise ValueError("Automatic MLX sizing requires the Qwen3.5-4B cache layout")
+    query = ("import mlx.core as mx, psutil; "
+             "print(psutil.virtual_memory().available, mx.device_info()['max_recommended_working_set_size'])")
+    available, metal = map(int, subprocess.check_output([str(python), "-c", query], text=True, timeout=15).split())
+    weights = sum(p.stat().st_size for p in path.glob("*.safetensors"))
+    return plan(available=available, metal=metal, weights=weights, recycle=int(float(recycle_gib) * _GIB),
+                context=context, slots=slots)
+
+
+class Admission:
+    """FIFO reservations for private KV, including the requested continuation. Single event loop."""
+
+    def __init__(self, capacity: Capacity, slots: int, max_input: int, context: int):
+        self.capacity = capacity
+        self.slots = slots
+        self.max_input = max_input
+        self.context = context
+        self._active: dict[str, int] = {}
+        self._waiting: dict[str, asyncio.Event] = {}
+        self.unconfirmed: set[str] = set()
+
+    def _wake_next(self):
+        if self._waiting:
+            next(iter(self._waiting.values())).set()
+
+    def cancel_waiter(self, rid: str) -> bool:
+        if wake := self._waiting.pop(rid, None):
+            wake.set()
+            self._wake_next()
+            return True
+        return False
+
+    @asynccontextmanager
+    async def reserve(self, payload: dict):
+        rid = payload["rid"]
+        ids, params = payload.get("input_ids"), payload.get("sampling_params", {})
+        if (payload.get("stream") or not isinstance(ids, list) or not ids or not all(type(i) is int for i in ids)
+                or not isinstance(params, dict) or params.get("n", 1) != 1):
+            raise HTTPException(422, "Automatic MLX sizing requires one token-ID prompt per request")
+        new = params.get("max_new_tokens")
+        if new is not None and (type(new) is not int or new < 1):
+            raise HTTPException(422, "Invalid max_new_tokens")
+        length = self.context if new is None else len(ids) + new
+        if len(ids) > self.max_input or length > self.context:
+            raise HTTPException(422, "Request exceeds the MLX context")
+        cost = private_tokens(length)
+        if rid in self._active or rid in self._waiting:
+            raise HTTPException(409, "Duplicate generation request ID")
+        wake = self._waiting[rid] = asyncio.Event()
+        try:
+            while True:
+                if self._waiting.get(rid) is not wake:
+                    raise HTTPException(409, "Generation was aborted before admission")
+                if (next(iter(self._waiting)) == rid and len(self._active) < self.slots
+                        and cost + sum(self._active.values()) <= self.capacity.private):
+                    break
+                wake.clear()
+                await wake.wait()
+            del self._waiting[rid]
+            self._active[rid] = cost
+            self._wake_next()
+        finally:
+            if self._waiting.get(rid) is wake:
+                self.cancel_waiter(rid)
+        try:
+            yield
+        finally:
+            # Native abort is asynchronous. A transport failure cannot prove
+            # cleanup, so retain the charge until the next verified policy drain.
+            if rid not in self.unconfirmed:
+                del self._active[rid]
+            self._wake_next()

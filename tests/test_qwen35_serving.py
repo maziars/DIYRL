@@ -136,7 +136,7 @@ class ServingProfileTests(unittest.TestCase):
 class RunnerReadbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrong_cache_profile_fails_even_with_reload_plugin(self):
         with tempfile.TemporaryDirectory() as tmp:
-            worker = MacSGLang(CheckpointCache(Path(tmp)), Path("python"), 16, 2048, 10, qwen35_prefill_block=64)
+            worker = MacSGLang(CheckpointCache(Path(tmp)), Path("python"), 16, 2048, 10, qwen35_prefill_block=64, max_total_tokens=8192)
             worker.url = "http://native"
             await worker.http.aclose()
             plugin = {"pid": 7, "reload": True, "reclaim": True, "prefill_block": 64, "decode_width": 1}
@@ -150,8 +150,13 @@ class RunnerReadbackTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, "admission limits"):
                     await worker._plugin_pid()
                 plugin.update(max_input_tokens=2041, max_context_tokens=2046)
+                plugin.update(max_total_tokens=8192, slots=8)
+                with self.assertRaisesRegex(RuntimeError, "cache capacity"):
+                    await worker._plugin_pid()
+                plugin.update(slots=16)
                 self.assertEqual(await worker._plugin_pid(), 7)
                 self.assertEqual(worker.native_profile, {"qwen35_prefill_block": 64, "decode_width": 16,
-                                                        "max_input_tokens": 2041, "max_context_tokens": 2046})
+                                                        "max_input_tokens": 2041, "max_context_tokens": 2046,
+                                                        "max_total_tokens": 8192})
             finally:
                 await worker.close()
