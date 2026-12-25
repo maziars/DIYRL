@@ -88,7 +88,7 @@ class SparkActor(upstream.MegatronTrainRayActor):
         if getattr(self.args, "diyrl_dp_limits", None):
             from .dp_packing import training_window
 
-            with training_window(self, rollout_data):
+            with training_window(self, rollout_data, rollout_id):
                 return super().train_actor(rollout_id, rollout_data, external_data)
         if not os.environ.get("DIYRL_FIXED_BATCHES"):
             return super().train_actor(rollout_id, rollout_data, external_data)

@@ -61,7 +61,7 @@ def coordinated_plan(plans):
     return result
 
 
-def preflight(args, data, limits, swap, group, *, reference=False):
+def preflight(args, data, limits, swap, group, *, reference=False, execution=False):
     """No participant may enter reference scoring while a peer rejects its partition."""
     import torch.distributed as dist
 
@@ -75,9 +75,14 @@ def preflight(args, data, limits, swap, group, *, reference=False):
             raise ValueError("Invalid optimizer state or logical update size")
         packs = data["micro_batch_indices"]
         lengths = data["total_lengths"]
-        if (sorted(i for pack in packs for i in pack) != list(range(len(lengths)))
-                or data["num_microbatches"] != [len(packs)]):
+        indices = [i for pack in packs for i in pack]
+        if (len(set(indices)) != len(indices) or data["num_microbatches"] != [len(packs)]
+                or (not execution and sorted(indices) != list(range(len(lengths))))):
             raise ValueError("Incomplete or duplicated local partition")
+        if execution:
+            # Empty packs are synchronization slots in an already verified plan.
+            packs = [p or [len(lengths)] for p in packs]
+            lengths = [*lengths, 128]
         plan = local_plan(lengths, packs, **vars(limits))
         report = (None, (limits, swap.resident, swap.evicted, reference, data["global_batch_sizes"]), plan)
     except Exception as exc:
@@ -101,15 +106,33 @@ class _Batches:
         spill, positions = next(self.plans)
         self.window.before(spill)
         self.window.notify("forward", positions=positions, resident=self.window.swap.resident)
-        return self.iterator.get_next(keys)
+        iterator = self.iterator
+        if not iterator.micro_batch_indices[iterator.offset]:
+            from diyrl.long_context.sparse import padding_iterator
+
+            iterator.offset += 1
+            iterator = padding_iterator(iterator.rollout_data["tokens"][0].device, cp_size=1)
+        batch = iterator.get_next([*keys, "diyrl_coefficients"])
+        batch["diyrl_notify"] = self.window.notify
+        return batch
 
 
 def train_step(args, rollout_id, step_id, data_iterator, model, optimizer, opt_param_scheduler,
                num_microbatches, step_global_batch_size, *, native, plans, window, **kwargs):
     from slime.backends.megatron_utils import model as backend
 
-    if step_id != 0 or len(plans) != num_microbatches or len(data_iterator) != 1:
+    if step_id != 0 or len(data_iterator) != 1:
         raise RuntimeError("DP schedule changed after preflight")
+    rows = data_iterator[0].rollout_data
+    if plans is None:
+        # The rollout hook has now checked final advantages on every rank.
+        # No preliminary scoring pass is allowed in this window.
+        plans = preflight(args, rows, args.diyrl_dp_limits, window.swap, window.group,
+                          execution="packing/collected_rollouts" in rows)
+        if window.swap.evicted and not any(flag for flag, _ in plans):
+            window._transfer("reload")
+    if len(plans) != num_microbatches:
+        raise RuntimeError("DP schedule length changed")
     config = backend.get_model_config(model[0])
     original = config.finalize_model_grads_func
 
@@ -126,13 +149,17 @@ def train_step(args, rollout_id, step_id, data_iterator, model, optimizer, opt_p
                         optimizer, opt_param_scheduler, num_microbatches, step_global_batch_size, **kwargs)
         if not window.finished or not window.swap.resident or not math.isfinite(float(result[1])):
             raise RuntimeError("DP training did not finalize gradients and restore Adam")
+        if "packing/diagnostic_mass" in rows:
+            from diyrl.long_context.sparse import scored_metrics
+
+            return scored_metrics(result[0], rows, step_global_batch_size), result[1]
         return result
     finally:
         config.finalize_model_grads_func = original
 
 
 @contextmanager
-def training_window(actor, data):
+def training_window(actor, data, rollout_id):
     from slime.backends.megatron_utils import model
     from slime.utils.distributed_utils import get_gloo_group
     from diyrl.long_context.step import Window, validated
@@ -140,15 +167,20 @@ def training_window(actor, data):
     limits = actor.args.diyrl_dp_limits
     group = get_gloo_group()
     reference = "ref" in actor.weights_backuper.backup_tags
-    plans = preflight(actor.args, data, limits, actor.phase_swap, group, reference=reference)
+    deferred = getattr(actor.args, "diyrl_plan_rl", False)
+    validated(lambda: (None, (rollout_id, deferred, reference, actor.phase_swap.resident,
+                              actor.phase_swap.evicted, data["global_batch_sizes"], limits)), group)
+    if deferred and reference:
+        raise RuntimeError("Sparse DP cannot defer validation across reference scoring")
+    plans = None if deferred else preflight(actor.args, data, limits, actor.phase_swap, group, reference=reference)
     logger.info("DP training packs (spill, padded positions): %s", plans)
     window = Window(actor.phase_swap, actor.optimizer, group,
                     lambda event, **info: logger.info("DP training %s %s", event, info))
     native = model.train_one_step
     try:
-        if not any(flag for flag, _ in plans) and window.swap.evicted:
+        if plans is not None and not any(flag for flag, _ in plans) and window.swap.evicted:
             window._transfer("reload")
-        if any(flag for flag, _ in plans) and reference:
+        if reference and any(flag for flag, _ in plans):
             # Reference scoring runs first. Keep a verified BF16 actor snapshot
             # while masters are unavailable so one spill covers both passes.
             window.before(True)

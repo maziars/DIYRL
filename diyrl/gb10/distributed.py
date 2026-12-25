@@ -40,7 +40,13 @@ def check_two_sparks(args, *, resume: bool) -> None:
 
 def create_local_rollout_manager(args, pg):
     # The manager reads driver-local receipts and connects to the loopback Dressage proxy.
-    return RolloutManager.options(
+    manager_cls = RolloutManager
+    if getattr(args, "diyrl_dp_dispatch", False):
+        from .sparse_manager import manager
+        manager_cls = manager()
+    transport = {"enable_tensor_transport": True} if getattr(args, "rollout_data_transport", None) == "nixl" else {}
+    return manager_cls.options(
+        **transport,
         num_cpus=1, num_gpus=0,
         scheduling_strategy=NodeAffinitySchedulingStrategy(ray.get_runtime_context().get_node_id(), soft=False),
         runtime_env={"env_vars": add_default_ray_env_vars()},

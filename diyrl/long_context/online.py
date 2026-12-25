@@ -1,4 +1,4 @@
-"""Static CP integration at Dressage's converter and Slime's single-update boundary."""
+"""Configure the online learner and finish scheduling after Slime computes advantages."""
 
 import logging
 import math
@@ -14,6 +14,10 @@ logger = logging.getLogger(__name__)
 
 
 def configure(args):
+    args.diyrl_pg_contract = os.environ.get("DIYRL_PG_CONTRACT")
+    args.diyrl_skip_zero = os.environ.get("DIYRL_SKIP_ZERO") == "1"
+    args.diyrl_aggregation = os.environ.get("DIYRL_PG_AGGREGATION", "native")
+    args.diyrl_divisor = float(os.environ["DIYRL_PG_DIVISOR"]) if os.environ.get("DIYRL_PG_DIVISOR") else None
     if args.context_parallel_size != 2:
         if "DIYRL_DP_LIMITS" in os.environ:
             import json
@@ -24,11 +28,22 @@ def configure(args):
             args.diyrl_overlength = os.environ["DIYRL_OVERLENGTH"]
             if args.diyrl_dp_limits.pack_limit != args.max_tokens_per_gpu:
                 raise ValueError("Inconsistent CP=1 scheduling limits")
+        requested = args.diyrl_skip_zero or args.diyrl_aggregation != "native" or bool(args.diyrl_pg_contract)
+        args.diyrl_plan_rl = args.diyrl_dp_dispatch = False
+        if requested:
+            from .sparse import _supported
+
+            if not _supported(args):
+                if args.diyrl_aggregation != "native" or args.diyrl_pg_contract:
+                    raise ValueError("Incompatible loss or scoring pass for explicit policy reduction")
+                logger.warning("Keeping dense training: KL, entropy, another loss term or scoring pass is active")
+                args.diyrl_skip_zero = False
+            else:
+                if not getattr(args, "diyrl_dp_limits", None):
+                    raise ValueError("CP=1 sparse scheduling requires explicit resolved DP limits")
+                args.diyrl_plan_rl = True
+                args.diyrl_dp_dispatch = args.actor_num_nodes > 1
         return
-    args.diyrl_pg_contract = os.environ.get("DIYRL_PG_CONTRACT")
-    args.diyrl_skip_zero = os.environ.get("DIYRL_SKIP_ZERO") == "1"
-    args.diyrl_aggregation = os.environ.get("DIYRL_PG_AGGREGATION", "native")
-    args.diyrl_divisor = float(os.environ["DIYRL_PG_DIVISOR"]) if os.environ.get("DIYRL_PG_DIVISOR") else None
     if not (
         args.use_rollout_logprobs
         and args.use_dynamic_batch_size

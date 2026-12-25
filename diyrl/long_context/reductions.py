@@ -18,6 +18,7 @@ class Reduction:
     mode: str = "native"
     divisor: float | None = None
     weights: Mapping | None = None
+    final_at_conversion: bool = False
 
 
 def prepare_update(rollout_ids, target_counts, *, reduction="rollout", divisor=None, weights=None):
@@ -71,9 +72,9 @@ def policy_reducer(total_lengths, response_lengths, masks, calculate_per_token_l
     batch = _batch.get()
     if calculate_per_token_loss or batch is None:
         raise RuntimeError("Frozen reductions require the DIYRL rollout-mean training step")
-    positions = batch["response_offsets"]
-    local_masks = [m[pos] for m, pos in zip(masks, positions, strict=True)]
-    sizes = [pos.numel() for pos in positions]
+    positions = batch.get("response_offsets")
+    local_masks = masks if positions is None else [m[pos] for m, pos in zip(masks, positions, strict=True)]
+    sizes = [len(mask) for mask in local_masks]
     weights = batch["diyrl_coefficients"]
 
     def reduce(values):

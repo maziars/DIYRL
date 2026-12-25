@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from .packing import padded
 
 
-def prepare(rows, objective, budgets, *, device="cuda", cp_size=2):
+def prepare(rows, objective, budgets, *, device="cuda", cp_size=2, dp_packing=False):
     """Convert a complete logical update. Never infer episode membership from a pack."""
     from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
@@ -21,7 +21,9 @@ def prepare(rows, objective, budgets, *, device="cuda", cp_size=2):
     ids = [r.get("rollout_id", i) for i, r in enumerate(rows)]
     lengths = [len(r["input_ids"]) for r in rows]
     size = len(set(ids))
-    packs = budgets.plan(lengths, ids, size, cp_size)
+    if dp_packing and (objective != "rl" or cp_size != 1):
+        raise ValueError("Unpadded DP preparation requires CP=1 RL")
+    packs = [] if dp_packing else budgets.plan(lengths, ids, size, cp_size)
     fields = dict(
         tokens=[],
         loss_masks=[],
@@ -39,7 +41,7 @@ def prepare(rows, objective, budgets, *, device="cuda", cp_size=2):
         tokens = torch.as_tensor(row["input_ids"])
         if tokens.shape != (n,) or tokens.dtype != torch.long or tokens.min() < 0 or tokens.max() >= 248320:
             raise ValueError("Expected a flat sequence of Qwen3.5 token IDs")
-        total = padded(n)
+        total = n if dp_packing else padded(n)
         pad = total - n
         if objective == "sft":
             labels = torch.as_tensor(row["labels"])

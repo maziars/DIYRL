@@ -16,7 +16,7 @@ POLICY = "diyrl.generation.hybrid_metrics.policy_loss"
 
 
 def _supported(args):
-    if (args.context_parallel_size != 2 or args.tensor_model_parallel_size != 1
+    if (args.tensor_model_parallel_size != 1
             or args.pipeline_model_parallel_size != 1 or not args.use_rollout_logprobs
             or args.rollout_top_p != 1 or args.rollout_temperature != 1
             or args.loss_type != "custom_loss" or args.advantage_estimator != "grpo"):
@@ -27,6 +27,20 @@ def _supported(args):
         "get_mismatch_metrics", "use_tis", "calculate_per_token_loss", "allgather_cp", "recompute_loss_function",
         "attention_dropout", "hidden_dropout",
     ))
+
+
+def _record_coverage(data):
+    """Keep unscored episodes in the rollout table with no invented scores."""
+    from diyrl.generation.hybrid_metrics import _trace
+
+    trace = _trace.get()
+    if trace is None or "source_names" not in data:
+        return
+    for rid, metadata in zip(data["rollout_ids"], data["source_names"], strict=True):
+        if isinstance(metadata, dict) and "diyrl_generation" in metadata:
+            backend = metadata["diyrl_generation"]["episode_backend"]
+            if trace.backends.setdefault(rid, backend) != backend:
+                raise ValueError("Conflicting backend metadata for one trajectory")
 
 
 def _validate(data, size):
@@ -41,7 +55,7 @@ def _validate(data, size):
             raise ValueError("Nonfinite reward")
 
 
-def _local(data):
+def _local(data, cp_size=2):
     from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
 
     counts, selected, checks = [], [], []
@@ -49,7 +63,7 @@ def _local(data):
         data["total_lengths"], data["response_lengths"], data["loss_masks"], data["advantages"],
         data["rollout_log_probs"], strict=True,
     ):
-        if n % ALIGNMENT or not 0 <= r < n or mask.shape != (r,):
+        if (cp_size > 1 and n % ALIGNMENT) or not 0 <= r < n or mask.shape != (r,):
             raise ValueError("Misaligned static RL segment")
         owned = slice_log_prob_with_cp(mask, n, r)
         if adv.shape != owned.shape or scores.shape != owned.shape:
@@ -70,6 +84,7 @@ def schedule(data, budgets, size, *, skip, reduction=Reduction(), update_id=None
 
     def prepare():
         _validate(data, size)
+        _record_coverage(data)
         counts, selected = _local(data)
         # Both ranks receive full tokens and masks. The behavior scores and
         # final advantages, in contrast, are sharded by shifted target index.
@@ -141,12 +156,13 @@ def schedule(data, budgets, size, *, skip, reduction=Reduction(), update_id=None
     return metrics
 
 
-def padding_iterator(device):
+def padding_iterator(device, *, cp_size=2):
     """Keep Megatron's collectives and real Adam/scheduler step when every gradient is zero."""
     from slime.backends.megatron_utils.cp_utils import slice_log_prob_with_cp
     from slime.backends.megatron_utils.data import DataIterator
 
-    n, r = ALIGNMENT, ALIGNMENT - 1
+    n = ALIGNMENT if cp_size > 1 else 128
+    r = n - 1
     zero = slice_log_prob_with_cp(torch.zeros(r, device=device), n, r)
     rows = dict(tokens=[torch.zeros(n, dtype=torch.long, device=device)], total_lengths=[n],
                 response_lengths=[r], rollout_ids=[-1], source_names=[None],
@@ -156,35 +172,57 @@ def padding_iterator(device):
     return DataIterator(rows, [[0]])
 
 
+def declaration(args, data, *, early=False):
+    """Separate the objective contract from how ranks divide a batch."""
+    from slime.utils.misc import load_function
+
+    contract = args.diyrl_pg_contract
+    external = args.custom_loss_function_path != POLICY or bool(args.custom_pg_loss_reducer_function_path)
+    reason = ""
+    reduction = None
+    if (not _supported(args) or data.get("log_probs") or not data.get("rollout_log_probs")
+            or len(data.get("num_microbatches", [1])) != 1):
+        reason = "unsupported objective or scoring pass"
+    elif contract:
+        reduction = load_function(contract)(args, data)
+        if reduction is None:
+            reason = "caller declined"
+        elif not isinstance(reduction, Reduction):
+            raise ValueError("Policy contract must return a Reduction or None")
+    elif external:
+        reason = "custom loss or reducer has no declaration"
+    else:
+        reduction = Reduction(args.diyrl_aggregation, args.diyrl_divisor)
+    if reduction is not None:
+        if not isinstance(reduction, Reduction) or (external and reduction.mode != "native"):
+            raise ValueError("External losses and custom PG reducers must declare native scaling")
+    elif args.diyrl_aggregation != "native" or args.custom_loss_function_path != POLICY:
+        raise ValueError("An external loss must affirm the requested scoring and normalization contract")
+    if early and reduction is not None and (
+        args.normalize_advantages or args.custom_advantage_function_path or (contract and not reduction.final_at_conversion)
+    ):
+        if reduction.mode != "native":
+            raise ValueError("An early DP reduction needs complete, final normalization metadata")
+        return None, "final advantages are only known on the learner"
+    return reduction, reason
+
+
 def online_update(args, data, rollout_id):
     """Run inside Slime's post-advantage hook, before the first learner step."""
     from megatron.core import mpu
     from slime.utils.distributed_utils import get_gloo_group
-    from slime.utils.misc import load_function
+
+    if args.context_parallel_size == 1:
+        from .dp_schedule import learner_update
+
+        return learner_update(args, data, rollout_id)
 
     def declare():
-        contract = args.diyrl_pg_contract
-        external = (args.custom_loss_function_path != POLICY or bool(args.custom_pg_loss_reducer_function_path))
-        if (not _supported(args) or mpu.get_data_parallel_world_size(with_context_parallel=False) != 1
-                or mpu.get_context_parallel_world_size() != 2 or data.get("log_probs")
-                or not data.get("rollout_log_probs") or len(data["num_microbatches"]) != 1):
-            reduction, reason = None, "unsupported objective, scoring pass or topology"
-        elif contract:
-            # This is trusted caller code, like Slime's custom reducer. Return
-            # None to decline an objective whose zero terms cannot be proven.
-            reduction, reason = load_function(contract)(args, data), "caller declined"
-        elif external:
-            reduction, reason = None, "custom loss or reducer has no declaration"
-        else:
-            reduction = Reduction(args.diyrl_aggregation, args.diyrl_divisor)
-            reason = ""
-        if reduction is not None:
-            if not isinstance(reduction, Reduction) or (external and reduction.mode != "native"):
-                raise ValueError("External losses and custom PG reducers must declare native scaling")
-            reason = ""
-        elif args.diyrl_aggregation != "native" or args.custom_loss_function_path != POLICY:
-            raise ValueError("An external static loss must affirm its CP scoring and normalization contract")
-        return (reduction, reason), (reduction, reason, args.diyrl_skip_zero, contract,
+        if (mpu.get_data_parallel_world_size(with_context_parallel=False) != 1
+                or mpu.get_context_parallel_world_size() != 2):
+            raise ValueError("Expected the static two-rank CP group")
+        reduction, reason = declaration(args, data)
+        return (reduction, reason), (reduction, reason, args.diyrl_skip_zero, args.diyrl_pg_contract,
                                     args.custom_loss_function_path, args.custom_pg_loss_reducer_function_path)
 
     reduction, reason = validated(declare, get_gloo_group())

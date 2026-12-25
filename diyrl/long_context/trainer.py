@@ -133,16 +133,22 @@ class Trainer:
                skip_zero=False, reduction="native", divisor=None, weights=None):
         from slime.backends.megatron_utils.data import get_data_iterator
 
-        if self.args.context_parallel_size != dist.get_world_size():
-            raise ValueError("Prepared updates require CP=world size. DP experiments must partition explicitly.")
         if not self.healthy:
             raise RuntimeError("Previous update failed. Resume from a completed checkpoint.")
         from slime.utils.distributed_utils import get_gloo_group
 
+        cp = self.args.context_parallel_size
+        use_dp = cp == 1 and objective == "rl" and (
+            dist.get_world_size() > 1 or skip_zero or reduction != "native"
+        )
+
         def prepare_update():
+            if not use_dp and cp != dist.get_world_size():
+                raise ValueError("Prepared data parallelism currently requires RL")
             if reduction == "native" and (divisor is not None or weights is not None):
                 raise ValueError("Native loss does not accept a divisor or weights")
-            result = prepare(rows, objective, budgets, cp_size=self.args.context_parallel_size)
+            result = prepare(rows, objective, budgets, cp_size=cp,
+                             device="cpu" if use_dp else "cuda", dp_packing=use_dp)
             # Include full, unsharded behavior scores and target masks. A
             # schedule alone cannot detect two files with equal row lengths.
             payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=lambda v: v.tolist())
@@ -151,6 +157,24 @@ class Trainer:
 
         fields, size = validated(prepare_update, get_gloo_group())
         packing = None
+        if use_dp:
+            from diyrl.gb10.dp_packing import Limits
+            from .dp_schedule import prepared_step
+            from .reductions import Reduction
+
+            if self.args.custom_pg_loss_reducer_function_path and (skip_zero or reduction != "native"):
+                raise ValueError("A custom prepared reducer requires dense native aggregation")
+            self.args.custom_loss_function_path = "diyrl.generation.hybrid_metrics.policy_loss"
+            self.healthy = False
+            self.models[0].train()
+            metrics, norm, ticket = prepared_step(
+                self, fields, size, Limits(**vars(budgets)), Reduction(reduction, divisor, weights), skip_zero, notify
+            )
+            self.healthy = True
+            self.iteration += 1
+            return dict(iteration=self.iteration, grad_norm=float(norm), metrics=metrics,
+                        packs=ticket.packs, partition=ticket.indices, packing=ticket.metrics,
+                        lengths=fields["total_lengths"])
         if skip_zero or reduction != "native":
             from .reductions import Reduction
             from .sparse import schedule

@@ -317,6 +317,32 @@ class ReleaseRecipesTests(unittest.TestCase):
             self.assertEqual(args.dp_limits.maximum, 66560)
             self.assertEqual(args.overlength_policy, "reject")
 
+    def test_reference_free_and_default_kl_are_independent_of_skip_and_placement(self):
+        from diyrl.train import configure_worker_capacity, worker_environment
+
+        for name in ("one-spark.toml", "two-sparks.toml"):
+            inventory = self.inventory(name)
+            for skip in ([], ["--skip-zero-gradient"]):
+                stock = self.parsed(inventory, *skip)
+                cmd = trainer_command(stock)
+                self.assertIn("--ref-load", cmd)
+                self.assertEqual(cmd[cmd.index("--kl-loss-coef") + 1], "0.001")
+                args = self.parsed(inventory, *skip, "--kl-loss-coef", "0",
+                                   "--pg-aggregation", "fixed", "--pg-divisor", "102400")
+                configure_worker_capacity(args)
+                cmd = trainer_command(args)
+                env = worker_environment(args)
+                self.assertNotIn("--ref-load", cmd)
+                self.assertNotIn("--use-kl-loss", cmd)
+                self.assertEqual(cmd[cmd.index("--kl-loss-coef") + 1], "0")
+                self.assertIn("--rollout-data-postprocess-path", cmd)
+                self.assertEqual(env["DIYRL_PG_AGGREGATION"], "fixed")
+                self.assertEqual(env["DIYRL_SKIP_ZERO"], str(int(bool(skip))))
+            smoke = self.parsed(inventory, "--smoke", "--skip-zero-gradient", "--kl-loss-coef", "0")
+            self.assertEqual(smoke.entropy_coef, 0.01)
+            smoke = self.parsed(inventory, "--smoke", "--skip-zero-gradient", "--kl-loss-coef", "0", "--entropy-coef", "0")
+            self.assertEqual(smoke.entropy_coef, 0.)
+
     def test_frozen_reduction_cli_and_invalid_combinations(self):
         from diyrl.train import configure_worker_capacity, worker_environment
 
@@ -328,7 +354,7 @@ class ReleaseRecipesTests(unittest.TestCase):
         self.assertEqual(env["DIYRL_SKIP_ZERO"], "1")
         self.assertEqual(env["DIYRL_PG_AGGREGATION"], "fixed")
         self.assertEqual(float(env["DIYRL_PG_DIVISOR"]), 8192.)
-        for extra in (["--skip-zero-gradient"], [*base, "--pg-aggregation", "fixed"],
+        for extra in (["--kl-loss-coef", "-1"], [*base, "--pg-aggregation", "fixed"],
                       [*base, "--pg-divisor", "32"], [*base, "--pg-aggregation", "token", "--pg-reducer", "x.y"],
                       ["--resident-tokens-per-gpu", "126"]):
             with self.subTest(extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):

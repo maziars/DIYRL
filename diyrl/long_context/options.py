@@ -30,7 +30,10 @@ def online_options(parser):
     parser.add_argument("--max-training-sequence-length", type=int, help="Maximum positions in one training segment")
     parser.add_argument("--overlength-policy", choices=("mask", "reject"),
                         help="Mask a clipped ALFWorld segment or reject it intact")
-    parser.add_argument("--skip-zero-gradient", action="store_true", help="Opt in to zero-contribution CP=2 packs")
+    parser.add_argument("--kl-loss-coef", type=float,
+                        help="KL loss coefficient (default 0.001 on CP=1, zero on CP=2). Zero omits the reference.")
+    parser.add_argument("--skip-zero-gradient", action="store_true",
+                        help="Skip zero policy contributions when the complete objective permits it")
     parser.add_argument("--pg-aggregation", choices=("native", "rollout", "fixed", "token"), default="native")
     parser.add_argument("--pg-divisor", type=float)
     parser.add_argument("--pg-contract", help="Import path of a trusted reduction declaration for an external objective")
@@ -41,7 +44,18 @@ def resolve_online(args, profile):
     from diyrl.gb10.dp_packing import Limits
 
     args.dp_limits = None
-    if args.context_parallel_size == 2:
+    static = args.context_parallel_size == 2
+    if args.kl_loss_coef is None:
+        args.kl_loss_coef = 0. if static else 0.001
+    if not math.isfinite(args.kl_loss_coef) or args.kl_loss_coef < 0 or static and args.kl_loss_coef:
+        raise ValueError("Expected a nonnegative KL loss coefficient. Static CP requires zero KL.")
+    if (args.pg_aggregation == "fixed") != (args.pg_divisor is not None):
+        raise ValueError("Only fixed aggregation requires --pg-divisor")
+    if args.pg_divisor is not None and (not math.isfinite(args.pg_divisor) or args.pg_divisor <= 0):
+        raise ValueError("Expected a finite positive --pg-divisor")
+    if args.pg_aggregation != "native" and (args.pg_reducer or args.pg_contract):
+        raise ValueError("Select one built-in or custom policy aggregation")
+    if static:
         if args.max_training_sequence_length is not None or args.overlength_policy:
             raise ValueError("The separate training segment policy currently applies to CP=1 only")
         if args.resident_tokens_per_gpu is None:
@@ -50,20 +64,16 @@ def resolve_online(args, profile):
             args.evicted_tokens_per_gpu = Budgets.evicted
         args.optimizer_eviction = args.optimizer_eviction or "auto"
         budgets(args)
-        if (args.pg_aggregation == "fixed") != (args.pg_divisor is not None):
-            raise ValueError("Only fixed aggregation requires --pg-divisor")
-        if args.pg_divisor is not None and (not math.isfinite(args.pg_divisor) or args.pg_divisor <= 0):
-            raise ValueError("Expected a finite positive --pg-divisor")
-        if args.pg_aggregation != "native" and (args.pg_reducer or args.pg_contract):
-            raise ValueError("Select one built-in or custom policy aggregation")
         return
-    if args.pg_reducer or args.gdn != "heads" or args.skip_zero_gradient or args.pg_contract or (
-        args.pg_aggregation != "native" or args.pg_divisor is not None
-    ):
-        raise ValueError("Custom policy loss and context parallel options require --context-parallel-size 2")
-    if all(value is None for value in (args.resident_tokens_per_gpu, args.evicted_tokens_per_gpu,
-                                       args.optimizer_eviction, args.max_training_sequence_length,
-                                       args.overlength_policy)):
+    if args.gdn != "heads":
+        raise ValueError("Head layout overrides require CP=2")
+    frozen = args.pg_aggregation != "native" or args.pg_contract or args.pg_reducer
+    if frozen and (args.kl_loss_coef or getattr(args, "entropy_coef", 0)):
+        raise ValueError("Custom policy reductions require zero KL and entropy coefficients")
+    if not (args.skip_zero_gradient or frozen) and all(value is None for value in (
+        args.resident_tokens_per_gpu, args.evicted_tokens_per_gpu, args.optimizer_eviction,
+        args.max_training_sequence_length, args.overlength_policy,
+    )):
         return
     if not profile.compact_alfworld or getattr(args, "fixed_batches", None):
         raise ValueError("Custom CP=1 budgets currently require an online 4B ALFWorld recipe")

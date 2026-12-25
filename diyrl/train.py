@@ -102,6 +102,10 @@ def arguments() -> argparse.Namespace:
     args.async_rollout = args.rollout_mode == "async"
     if args.spark_generation_slots is None:
         args.spark_generation_slots = 4 if args.trainer_nodes == 2 and not args.generation_worker else 0
+    if (args.pg_aggregation != "native" or args.pg_contract) and not (
+        args.spark_generation_slots or args.generation_worker or args.use_rollout_logprobs
+    ):
+        parser.error("Explicit policy reductions require --use-rollout-logprobs on an unmanaged learner")
     # The 0.8B qualification profile preserves its historical dataset behavior.
     args.checkpoint_prompt_cursor = bool(args.generation_worker or args.spark_generation_slots) and args.model != QWEN35
     for setting in ("prompts_per_update", "samples_per_prompt", "rollout_response_tokens",
@@ -255,6 +259,8 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
     profile = PROFILES[args.model]
     model_args = slime_model_arguments(SLIME, args.model)
     cp = getattr(args, "context_parallel_size", 1)
+    kl = getattr(args, "kl_loss_coef", 0.001 if cp == 1 else 0.)
+    plan_rl = cp == 1 and bool(getattr(args, "dp_limits", None)) and not kl and not args.entropy_coef
     limit = args.dp_limits.pack_limit if getattr(args, "dp_limits", None) else profile.max_tokens_per_gpu
     if cp == 2:
         model_args = options.model_args(model_args)
@@ -302,12 +308,14 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         "--actor-num-nodes", str(args.trainer_nodes), "--actor-num-gpus-per-node", "1",
         *placement, "--num-gpus-per-node", "1", "--no-offload-train",
         "--hf-checkpoint", str(args.hf_checkpoint),
-        *(["--ref-load", str(args.megatron_checkpoint)] if cp == 1 else ["--seq-length", "262144"]),
+        *(["--ref-load", str(args.megatron_checkpoint)] if kl else []),
+        *(["--seq-length", "262144"] if cp == 2 else []),
         "--load", str(args.resume_from or args.megatron_checkpoint),
         "--save", str(output / "train"), "--save-interval", str(args.save_interval),
         "--save-hf", str(output / "policies/rollout-{rollout_id}"),
         "--custom-megatron-init-path", ("diyrl.long_context.online.init" if cp == 2 else "diyrl.gb10.streaming_save.configure"),
-        *(["--rollout-data-postprocess-path", "diyrl.long_context.online.skip_disabled_kl"] if cp == 2 else []),
+        *(["--rollout-data-postprocess-path", "diyrl.long_context.online.skip_disabled_kl"]
+          if cp == 2 or plan_rl else []),
         "--rollout-function-path", collector,
         "--custom-generate-function-path", generate,
         "--custom-rm-path", "dressage.reward.custom_rm.custom_rm",
@@ -334,7 +342,7 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         "--log-probs-chunk-size", "128" if cp == 2 else "1024",
         "--attention-dropout", "0.0", "--hidden-dropout", "0.0",
         "--attention-softmax-in-fp32", "--attention-backend", "flash",
-        *(["--use-kl-loss", "--kl-loss-coef", "0.001", "--kl-loss-type", "low_var_kl"] if cp == 1
+        *(["--use-kl-loss", "--kl-loss-coef", str(kl), "--kl-loss-type", "low_var_kl"] if kl
           else ["--kl-coef", "0", "--kl-loss-coef", "0"]),
         "--accumulate-allreduce-grads-in-fp32", "--empty-unused-memory-level", "1",
         "--seed", "1234", "--rollout-seed", str(ROLLOUT_SEED),
@@ -349,9 +357,9 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
         command.extend(["--sglang-server-concurrency", str(slots)])
     if args.spark_generation_slots:
         command.extend(["--sglang-max-running-requests", str(args.spark_generation_slots)])
-    if cp == 2 and args.pg_reducer:
+    if getattr(args, "pg_reducer", None):
         command.extend(["--custom-pg-loss-reducer-function-path", args.pg_reducer])
-    if args.spark_generation_slots or cp == 2:
+    if args.spark_generation_slots or cp == 2 or plan_rl:
         command.extend([
             "--loss-type", "custom_loss", "--custom-loss-function-path", "diyrl.generation.hybrid_metrics.policy_loss",
         ])
@@ -421,7 +429,7 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
         environment.update(DIYRL_DP_LIMITS=json.dumps(vars(args.dp_limits)),
                            DIYRL_SEGMENT_LIMIT=str(args.max_training_sequence_length),
                            DIYRL_OVERLENGTH=args.overlength_policy)
-    if getattr(args, "context_parallel_size", 1) == 2:
+    if getattr(args, "context_parallel_size", 1) == 2 or getattr(args, "dp_limits", None):
         environment.update(DIYRL_SKIP_ZERO=str(int(getattr(args, "skip_zero_gradient", False))),
                            DIYRL_PG_AGGREGATION=getattr(args, "pg_aggregation", "native"),
                            DIYRL_PG_DIVISOR=str(getattr(args, "pg_divisor", None) or ""),

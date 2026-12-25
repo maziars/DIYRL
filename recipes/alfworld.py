@@ -72,6 +72,9 @@ def command(args, inventory):
            "--prompt-data", str(data / "train.jsonl"), "--environment-root", str(data / "alfworld_data"),
            "--last-iteration", str(args.last_iteration), "--output", str(args.output)]
     static = args.context_parallel_size == 2
+    short_4b = args.smoke and args.model in (QWEN3, QWEN35_4B)
+    if short_4b and args.entropy_coef is None:
+        args.entropy_coef = 0. if static else 0.01
     options.resolve_online(args, PROFILES[args.model])
     if args.offload_timeline_reads:
         cmd.append("--offload-timeline-reads")
@@ -82,22 +85,22 @@ def command(args, inventory):
         cmd.extend(["--context-parallel-size", "2", "--resident-tokens-per-gpu", str(limits.resident),
                     "--evicted-tokens-per-gpu", str(limits.evicted), "--optimizer-eviction", limits.policy,
                     "--gdn", args.gdn])
-        if args.pg_reducer:
-            cmd.extend(["--pg-reducer", args.pg_reducer])
-        if args.skip_zero_gradient:
-            cmd.append("--skip-zero-gradient")
-        if args.pg_aggregation != "native":
-            cmd.extend(["--pg-aggregation", args.pg_aggregation])
-        if args.pg_divisor is not None:
-            cmd.extend(["--pg-divisor", str(args.pg_divisor)])
-        if args.pg_contract:
-            cmd.extend(["--pg-contract", args.pg_contract])
     elif args.dp_limits:
         limits = args.dp_limits
         cmd.extend(["--max-training-sequence-length", str(args.max_training_sequence_length),
                     "--overlength-policy", args.overlength_policy, "--resident-tokens-per-gpu", str(limits.resident),
                     "--evicted-tokens-per-gpu", str(limits.evicted), "--optimizer-eviction", limits.policy])
-    short_4b = args.smoke and args.model in (QWEN3, QWEN35_4B)
+    cmd.extend(["--kl-loss-coef", str(args.kl_loss_coef)])
+    if args.pg_reducer:
+        cmd.extend(["--pg-reducer", args.pg_reducer])
+    if args.skip_zero_gradient:
+        cmd.append("--skip-zero-gradient")
+    if args.pg_aggregation != "native":
+        cmd.extend(["--pg-aggregation", args.pg_aggregation])
+    if args.pg_divisor is not None:
+        cmd.extend(["--pg-divisor", str(args.pg_divisor)])
+    if args.pg_contract:
+        cmd.extend(["--pg-contract", args.pg_contract])
     disk = slots > 0 and adapters[0] == "disk-sidecar"
     if disk:
         workers = inventory.get("spark_disk_workers")
@@ -113,7 +116,9 @@ def command(args, inventory):
     if short_4b:
         cmd.extend(["--prompts-per-update", "2", "--samples-per-prompt", "2", "--env-steps", "4",
                     "--rollout-response-tokens", "256", "--context-length", "8192",
-                    "--entropy-coef", "0" if static else "0.01", "--save-interval", "2"])
+                    "--save-interval", "2"])
+    if args.entropy_coef is not None:
+        cmd.extend(["--entropy-coef", str(args.entropy_coef)])
     if mac:
         cmd.extend(["--generation-worker", origin(inventory["generation_worker"])])
     if mac or disk:
@@ -152,6 +157,7 @@ def main(argv=None):
     parser.add_argument("--wandb-project", help="Enable online W&B logging in this project")
     parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--offload-timeline-reads", action="store_true", help="Render explicit non-draining timelines off the proxy loop")
+    parser.add_argument("--entropy-coef", type=float, help="Override the recipe entropy regularizer")
     options.online_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-command", action="store_true", help="Print the shell-quoted trainer command (default)")
