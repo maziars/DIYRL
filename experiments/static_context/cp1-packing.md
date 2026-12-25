@@ -34,6 +34,12 @@ The online CP=1 launcher takes 24,576 from the 4B model profile on both DP=1 and
 - [ ] Expose the per-GPU pack budget independently of the training segment policy. Test 24,575, 24,576 and 24,577 tokens, plus a rollout with two 16,384-token segments. At a 24,576 pack budget, the two segments must occupy different packs in the same optimizer update. For an oversized singleton, use a qualified larger memory budget or fail explicitly before dispatch. Slime alone permits an over-budget singleton.
 - [ ] Freeze complete updates before any budget-dependent clipping. Vary only the pack budget and verify identical tokens, IDs, rewards, advantages, behavior scores, masks and denominators. Include uneven lengths, masked targets, long observations and nonzero gradients.
 
+### Verify filtering and conditional optimizer eviction
+
+- [ ] Test the proposed `--max-training-sequence-length` independently of memory limits. Compare explicit rejection with opt-in ALFWorld masking for overlength segments. Verify the masked case contributes no token loss, retains its zero reward in the group baseline and preserves the logical update size. Keep generation limits unchanged.
+- [ ] Check `never`, `auto` and `always` at and just above each per-GPU budget multiplied by CP, accounting for padding. Under `auto`, split packs of individually fitting rows before spilling. A larger evicted budget alone must cause no transfer. Test an allowed singleton above the resident limit, then reject one beyond evicted capacity before forward.
+- [ ] On DP=2, test an update where only one rank needs eviction. Coordinate both ranks, reuse any generation spill and verify at most one eviction and reload per update. Check accumulated gradients across transfers and verify the restored optimizer after synchronization and before Adam. Qualify memory limits separately on one and two Sparks.
+
 ### Then benchmark the learner
 
 - [ ] Start with Qwen3.5-4B on one Spark and on two Sparks independently. Use a fixed-update driver that accepts both layouts. The current two-Spark online CLI requires live generation. Compare one segment per microbatch, the shipped 24,576 budget and 32,768 on identical short inputs. Try 49,152 and 65,536 only with measured memory headroom. Warm Adam first. Keep the reference, KL, entropy, precision, recomputation and optimizer policy fixed within each comparison.
