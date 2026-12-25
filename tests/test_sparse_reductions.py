@@ -207,3 +207,42 @@ class ScheduleIntegrationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_schedule(rows, limits)
             self.assertEqual(rows["micro_batch_indices"], [[0, 2], [1, 3]])
+
+    def test_undeclared_reducer_stays_dense_and_external_loss_requires_affirmation(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from diyrl.long_context import sparse
+
+        rows, limits = self.data()
+        args = SimpleNamespace(
+            context_parallel_size=2, tensor_model_parallel_size=1, pipeline_model_parallel_size=1,
+            use_rollout_logprobs=True, loss_type="custom_loss", advantage_estimator="grpo", rollout_top_p=1.,
+            rollout_temperature=1., diyrl_pg_contract=None, diyrl_skip_zero=True, diyrl_aggregation="native",
+            global_batch_size=3, diyrl_budgets=limits, custom_loss_function_path=sparse.POLICY,
+            custom_pg_loss_reducer_function_path="customer.reduce",
+        )
+        mpu = SimpleNamespace(get_context_parallel_world_size=lambda: 2,
+                              get_data_parallel_world_size=lambda **kw: 1)
+        declaration = [None]
+        modules = {
+            "megatron.core": SimpleNamespace(mpu=mpu),
+            "slime.utils.distributed_utils": SimpleNamespace(get_gloo_group=lambda: None),
+            "slime.utils.misc": SimpleNamespace(load_function=lambda _: lambda *a: declaration[0]),
+            "slime.utils.timer": SimpleNamespace(Timer=SimpleNamespace),
+        }
+        with patch.dict("sys.modules", modules), patch("diyrl.long_context.step._agree"), \
+                patch.object(sparse, "schedule") as plan:
+            with self.assertLogs(sparse.logger.name, "WARNING"):
+                sparse.online_update(args, rows, 1)
+            plan.assert_not_called()
+            self.assertEqual(rows["micro_batch_indices"], [[0, 2], [1, 3]])
+            args.custom_loss_function_path = "customer.external_loss"
+            args.diyrl_pg_contract = "customer.declare"
+            with self.assertRaises(ValueError):
+                sparse.online_update(args, rows, 1)
+            declaration[0] = sparse.Reduction("fixed", divisor=8.)
+            with self.assertRaises(ValueError):
+                sparse.online_update(args, rows, 1)
+            declaration[0] = sparse.Reduction("native")
+            sparse.online_update(args, rows, 1)
+            plan.assert_called_once_with(rows, limits, 3, skip=True, reduction=declaration[0], update_id=1)
