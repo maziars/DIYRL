@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import hmac
 import json
 import logging
@@ -24,7 +24,8 @@ from diyrl.profiles import PROFILES, QWEN3
 
 from .protocol import Version, WorkerID
 from .config import synchronous_rollouts, uses_spark_disk_workers
-from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, policy_lag
+from .lease_cleanup import ReleaseMetrics, release_lease
+from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, acquisition_id, policy_lag
 
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,7 @@ class Worker:
     accepting: bool = True
     failed: bool = False
     reserved: int = 0
+    first_failure: str | None = None
 
 
 @dataclass
@@ -90,9 +92,12 @@ class Episode:
     target: RolloutTarget
     deadline: float
     worker: Worker | None = None
+    acquisition: str | None = None
     request_id: str | None = None
+    dispatched: set[str] = field(default_factory=set)
     abort_requested: bool = False
     releasing: asyncio.Task | None = None
+    release_error: str | None = None
     closing: bool = False
     turns: list[dict] = field(default_factory=list)
 
@@ -131,6 +136,13 @@ class HybridRouterClient(GB10RouterClient):
         if api_origin is not None:
             self.worker_api = GB10RouterClient(
                 api_origin, timeout=timeout, headers={"Authorization": f"Bearer {token}"}, **transport_options,
+            )
+        self.release_metrics = ReleaseMetrics()
+        self.retry_http = None
+        if self.mac_origin:
+            self.retry_http = httpx.AsyncClient(
+                headers={"Authorization": f"Bearer {token}"}, trust_env=False,
+                limits=httpx.Limits(max_keepalive_connections=0), transport=transport_options.get("transport"),
             )
         self.admission_timeout = admission_timeout
         self.trajectory_timeout = trajectory_timeout
@@ -223,6 +235,7 @@ class HybridRouterClient(GB10RouterClient):
 
     def _fault(self, worker: Worker, reason: str) -> None:
         logger.error("Closing hybrid worker %s: %s", worker.worker_id, reason)
+        worker.first_failure = worker.first_failure or reason
         worker.failed = True
         worker.accepting = False
         if self.atomic_cohort:
@@ -232,27 +245,48 @@ class HybridRouterClient(GB10RouterClient):
         self.changed.set()
 
     def _start_release(self, session: str, episode: Episode) -> asyncio.Task | None:
-        if episode.releasing is None and episode.worker is not None:
-            episode.releasing = asyncio.create_task(self._release_worker(session, episode, episode.worker))
+        if episode.releasing is None and episode.worker is not None and not episode.release_error:
+            if episode.worker.ready.backend == "mac":
+                metrics = self.release_metrics
+                metrics.pending += 1
+                metrics.peak_pending = max(metrics.peak_pending, metrics.pending)
+            episode.releasing = asyncio.create_task(self._release_worker(session, episode, episode.worker, monotonic()))
         return episode.releasing
 
     def _forget(self, session: str, episode: Episode) -> None:
         if self.episodes.get(session) is episode:
             del self.episodes[session]
 
-    async def _release_worker(self, session: str, episode: Episode, worker: Worker) -> None:
+    async def _release_worker(self, session: str, episode: Episode, worker: Worker, scheduled: float) -> None:
         try:
             if worker.ready.backend == "mac":
-                response = await self.worker_api.http.delete(f"{self.mac_origin}/trajectories/{session}", timeout=5)
-                response.raise_for_status()
-        except httpx.HTTPError:
-            self._fault(worker, "could not confirm native lease release")
+                episode.release_error = await release_lease(
+                    self.worker_api.http, self.retry_http, self.release_metrics, origin=self.mac_origin,
+                    worker=worker.worker_id, session=session, acquisition=episode.acquisition,
+                    policy=worker.ready.version, scheduled=scheduled,
+                )
+        except (Exception, asyncio.CancelledError) as exc:
+            # A detached cleanup must never turn an unexpected error into free capacity.
+            episode.release_error = (
+                f"Lease release worker={worker.worker_id} session={session} acquisition={episode.acquisition} "
+                f"policy={worker.ready.version} elapsed_s={monotonic()-scheduled:.3f} "
+                f"result={type(exc).__name__} disposition=unresolved"
+            )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
         finally:
-            worker.reserved -= 1
-            episode.worker = None
             episode.releasing = None
-            if episode.closing and episode.request_id is None:
-                self._forget(session, episode)
+            if worker.ready.backend == "mac":
+                self.release_metrics.pending -= 1
+            if episode.release_error:
+                self.release_metrics.unresolved += 1
+                self._fault(worker, episode.release_error)
+            else:
+                worker.reserved -= 1
+                episode.worker = None
+                episode.acquisition = None
+                if episode.closing and episode.request_id is None:
+                    self._forget(session, episode)
             self.changed.set()
 
     def _expire(self) -> None:
@@ -260,7 +294,8 @@ class HybridRouterClient(GB10RouterClient):
         for session, episode in list(self.episodes.items()):
             if episode.request_id is None and now >= episode.deadline:
                 episode.closing = True
-                if self._start_release(session, episode) is None:
+                self._start_release(session, episode)
+                if episode.worker is None:
                     self._forget(session, episode)
 
     async def drain(self, request: DrainRequest) -> dict:
@@ -273,20 +308,26 @@ class HybridRouterClient(GB10RouterClient):
         self.changed.set()
         try:
             async with asyncio.timeout(request.timeout):
-                while any(worker.reserved for worker in workers):
+                while True:
                     for session, episode in self.episodes.items():
                         worker = episode.worker
                         if worker and worker.ready.backend == request.backend and episode.request_id is None:
                             self._start_release(session, episode)
+                    for worker in workers:
+                        if worker.failed:
+                            raise HTTPException(503, f"Drain blocked by {worker.worker_id}: {worker.first_failure}")
+                    if not any(worker.reserved for worker in workers):
+                        break
                     self.changed.clear()
                     await self.changed.wait()
         except TimeoutError as exc:
             raise HTTPException(504, "Generation backend did not become idle") from exc
         finally:
             self.draining.remove(request.backend)
-        if any(worker.failed for worker in workers):
-            raise HTTPException(503, "Generation backend has an unverified request or release")
-        return {"backend": request.backend, "workers": [worker.worker_id for worker in workers]}
+        receipt = {"backend": request.backend, "workers": [worker.worker_id for worker in workers]}
+        if request.backend == "mac":
+            receipt["lease_cleanup"] = asdict(self.release_metrics)
+        return receipt
 
     def _choose(self, episode: Episode, excluded: set[str], prompt_tokens: int, new_tokens: int) -> Worker | None:
         latest = episode.turns[-1]["version"] if episode.turns else None
@@ -311,6 +352,8 @@ class HybridRouterClient(GB10RouterClient):
         try:
             async with asyncio.timeout(self.admission_timeout):
                 while True:
+                    if episode.release_error:
+                        raise HTTPException(503, episode.release_error)
                     if self.atomic_cohort and self.cohort is None:
                         raise HTTPException(409, "Synchronous generation cohort is closed")
                     if episode.closing or monotonic() >= episode.deadline:
@@ -326,19 +369,28 @@ class HybridRouterClient(GB10RouterClient):
                         worker.reserved += 1
                         episode.worker = worker
                         if worker.ready.backend == "mac":
-                            endpoint = f"{self.mac_origin}/trajectories/{session}"
-                            payload = episode.target.model_dump()
+                            # A physical lease is distinct from the logical TITO session.
+                            # Retry this PUT with the same key and exact selected policy.
+                            episode.acquisition = acquisition_id(session)
+                            endpoint = f"{self.mac_origin}/trajectories/{episode.acquisition}"
+                            run, step = worker.ready.version.split("-")
+                            payload = RolloutTarget(run=run, rollout_id=int(step), max_lag=0).model_dump()
                             try:
                                 response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
                             except httpx.TransportError:
-                                # Native registration is idempotent for the same session and rollout target.
                                 response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
                             if response.status_code in {429, 503}:
                                 excluded.add(worker.worker_id)
                                 await asyncio.shield(self._start_release(session, episode))
                                 continue
+                            if response.is_error:
+                                self._fault(worker, f"native registration failed (HTTP {response.status_code})")
                             response.raise_for_status()
-                            if response.json().get("version") != worker.ready.version:
+                            try:
+                                registered = response.json()
+                            except ValueError:
+                                registered = None
+                            if not isinstance(registered, dict) or registered.get("version") != worker.ready.version:
                                 self._fault(worker, "native lease returned a different policy")
                                 raise HTTPException(502, "Native lease returned a different policy")
                         # The driver can close admission during the Mac lease RPC.
@@ -378,7 +430,7 @@ class HybridRouterClient(GB10RouterClient):
 
     def _endpoint(self, session: str, worker: Worker):
         if worker.ready.backend == "mac":
-            return self.worker_api, f"{self.mac_origin}/trajectories/{session}"
+            return self.worker_api, f"{self.mac_origin}/trajectories/{self.episodes[session].acquisition}"
         if self.disk_origins is not None:
             return self.worker_api, f"{worker.ready.url}/policies/{worker.ready.version}"
         return self, worker.ready.url
@@ -394,6 +446,8 @@ class HybridRouterClient(GB10RouterClient):
             raise HTTPException(409, "An open hybrid trajectory is required for generation")
         if episode.request_id is not None:
             raise HTTPException(409, "Trajectory already has a generation request")
+        if request_id in episode.dispatched:
+            raise HTTPException(409, "Generation request was already dispatched")
         if monotonic() >= episode.deadline:
             self._expire()
             raise HTTPException(409, "Trajectory registration expired")
@@ -405,6 +459,7 @@ class HybridRouterClient(GB10RouterClient):
             if budget != requested:
                 sampling_params = {**sampling_params, "max_new_tokens": budget}
             client, endpoint = self._endpoint(routing_key, worker)
+            episode.dispatched.add(request_id)
             # A failed connection has sent no HTTP request. Keep the same lease,
             # endpoint and request ID for one retry. Never replay a write or read
             # failure: the model may already have sampled the turn.
@@ -441,6 +496,10 @@ class HybridRouterClient(GB10RouterClient):
         except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
             if worker is not None:
                 self._fault(worker, f"could not connect to generation worker ({type(exc).__name__})")
+            raise
+        except httpx.HTTPStatusError as exc:
+            if worker is not None:
+                self._fault(worker, f"native generation failed (HTTP {exc.response.status_code})")
             raise
         except httpx.DecodingError:
             if worker is not None:
@@ -491,7 +550,8 @@ class HybridRouterClient(GB10RouterClient):
             return None
         if task := self._start_release(session, episode):
             await asyncio.shield(task)
-        self._forget(session, episode)
+        if episode.worker is None:
+            self._forget(session, episode)
         return {"turns": episode.turns} if finish else None
 
     def status(self) -> dict:
@@ -499,11 +559,14 @@ class HybridRouterClient(GB10RouterClient):
         return {"workers": {
             worker_id: {
                 **worker.ready.model_dump(), "accepting": worker.accepting, "failed": worker.failed,
+                "first_failure": worker.first_failure,
+                "pending_releases": sum(e.worker is worker and e.releasing is not None
+                                        for e in self.episodes.values()),
                 "active_trajectories": worker.reserved,
                 "in_flight": sum(episode.worker is worker and episode.request_id is not None
                                  for episode in self.episodes.values()),
             } for worker_id, worker in self.workers.items()
-        }, "trajectories": len(self.episodes)}
+        }, "trajectories": len(self.episodes), "lease_cleanup": asdict(self.release_metrics)}
 
     async def get_weight_versions(self, **_kwargs):
         return {worker.ready.url: worker.ready.version for worker in self.workers.values() if worker.accepting}
@@ -517,6 +580,8 @@ class HybridRouterClient(GB10RouterClient):
         await asyncio.gather(*(self.drop(session) for session in list(self.episodes)))
         if self.worker_api is not None:
             await self.worker_api.close()
+        if self.retry_http is not None:
+            await self.retry_http.aclose()
         await super().close()
 
 

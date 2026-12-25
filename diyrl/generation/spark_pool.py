@@ -16,6 +16,7 @@ from slime.ray.utils import Lock, add_default_ray_env_vars
 from slime.utils.http_utils import init_http_client
 
 from .config import SPARK_PHASE_TIMEOUT as PHASE_TIMEOUT
+from .lease_cleanup import drain_receipt
 from .protocol import validate_generation
 from .publish import worker_client
 
@@ -120,7 +121,7 @@ class SparkPhaseSwap:
         response = self.routing.post(
             "/hybrid/drain", json={"backend": backend, "timeout": PHASE_TIMEOUT}, timeout=PHASE_TIMEOUT + 60,
         )
-        return response.raise_for_status().json()
+        return drain_receipt(response)
 
     def drain_sparks(self, rollout_id, record):
         if self.spark_admitted:

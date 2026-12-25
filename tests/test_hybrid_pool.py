@@ -335,7 +335,9 @@ class HybridPoolTests(unittest.IsolatedAsyncioTestCase):
             [(turn["turn_id"], turn["backend"], turn["version"], turn["output_logprobs"]) for turn in receipt["turns"]],
             [("alf-step0", "mac", OLD, [-0.25]), ("alf-step1", "cuda", NEW, [-0.25])],
         )
-        self.assertEqual(requests.count(("DELETE", "mac.test", "/trajectories/test")), 1)
+        lease = requests[0][2]
+        self.assertRegex(lease, r"^/trajectories/acq-[0-9a-f]{32}-test$")
+        self.assertEqual(requests.count(("DELETE", "mac.test", lease)), 1)
         self.assertEqual(pool.status()["trajectories"], 0)
 
     async def test_sticky_route_and_no_migration_to_an_older_policy(self):
@@ -401,11 +403,13 @@ class HybridPoolTests(unittest.IsolatedAsyncioTestCase):
         receipt = await pool.drop("episode", finish=True)
         self.assertEqual([(t["worker_id"], t["version"]) for t in receipt["turns"]],
                          [("spark", OLD), ("studio", NEW)])
+        lease = requests[2][1]
+        self.assertRegex(lease, r"^/trajectories/acq-[0-9a-f]{32}-episode$")
         self.assertEqual(requests, [("spark.test", f"/policies/{OLD}/generate"),
                                     ("spark.test", f"/policies/{OLD}/abort_request"),
-                                    ("mac.test", "/trajectories/episode"),
-                                    ("mac.test", "/trajectories/episode/generate"),
-                                    ("mac.test", "/trajectories/episode")])
+                                    ("mac.test", lease),
+                                    ("mac.test", f"{lease}/generate"),
+                                    ("mac.test", lease)])
 
     async def test_disk_worker_registers_only_its_configured_origin_native_policy_and_limits(self):
         pool = self.pool(lambda _: self.fail("Invalid registration reached a worker"),

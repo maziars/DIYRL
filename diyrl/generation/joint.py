@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from time import monotonic
 
+from .lease_cleanup import drain_receipt
 from .protocol import checkpoint_manifest, manifest_digest, validate_generation
 from .publish import publish, verified_mac_status, worker_client
 
@@ -50,10 +51,11 @@ class JointPhaseSwap:
         record("cohort_idle", started, rollout_id, workers=workers)
 
     def _drain_cohort(self):
-        drained = self.routing.post("/hybrid/cohort/drain", timeout=1260).raise_for_status().json()
+        drained = drain_receipt(self.routing.post("/hybrid/cohort/drain", timeout=1260))
         if drained["trajectories"] or any(w["accepting"] or w["in_flight"] or w["active_trajectories"]
                                           for w in drained["workers"].values()):
             raise RuntimeError("The generation cohort has outstanding admissions")
+        return drained
 
     def _release_sparks(self):
         released = self.sparks.release()
@@ -76,8 +78,8 @@ class JointPhaseSwap:
 
     def release(self, rollout_id, record):
         started = monotonic()
-        self._drain_cohort()
-        record("cohort_drain", started, rollout_id)
+        drained = self._drain_cohort()
+        record("cohort_drain", started, rollout_id, lease_cleanup=drained.get("lease_cleanup", {}))
         self._yield_sparks(rollout_id, record)
 
     def enter_training(self, actor, rollout_id, record):
@@ -97,8 +99,9 @@ class JointPhaseSwap:
     def _drain_backend(self, backend):
         if backend not in self.admitted_backends:
             return None
-        result = self.routing.post("/hybrid/drain", json={"backend": backend, "timeout": 1200},
-                                   timeout=1260).raise_for_status().json()
+        result = drain_receipt(self.routing.post(
+            "/hybrid/drain", json={"backend": backend, "timeout": 1200}, timeout=1260,
+        ))
         if result.get("backend") != backend:
             raise RuntimeError(f"Unexpected drain receipt for {backend}")
         self.admitted_backends.discard(backend)

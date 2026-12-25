@@ -79,6 +79,11 @@ def phase_metrics(event):
     values.update(_numbers(prefix, event, ("seconds", "unix_seconds", *PHASE_FIELDS.get(phase, ()))))
     if phase == "publish" and event.get("load_mode") in ("initial", "in_place"):
         values[f"{prefix}/in_place"] = int(event["load_mode"] == "in_place")
+    if phase in ("mac_pool_drain", "cohort_drain"):
+        cleanup = event.get("result", event).get("lease_cleanup", {})
+        values.update(_numbers(f"{prefix}/lease_cleanup", cleanup, (
+            "retries", "recovered", "unresolved", "pending", "peak_pending", "loop_lag_max_seconds",
+        )))
     if phase in ("cohort_publish", "spark_process_release", "spark_cache_release"):
         if studio := event.get("studio"):
             values.update(_numbers(f"{prefix}/studio", studio, ("slots", "routing_slots")))

@@ -94,6 +94,16 @@ class GenerationWandBTest(unittest.TestCase):
         self.assertEqual(row[f"{prefix}/worker/spark-a/slots"], 16)
         self.assertEqual(row[f"{prefix}/worker/spark-a/routing_slots"], 4)
 
+    def test_drain_reports_only_numeric_lease_metrics_for_both_schedules(self):
+        cleanup = {"retries": 2, "recovered": 1, "unresolved": 0, "pending": 0,
+                   "peak_pending": 3, "loop_lag_max_seconds": 5.2}
+        payload = {"lease_cleanup": {**cleanup, "session": "private", "request_id": 123}}
+        for phase, fields in (("cohort_drain", payload), ("mac_pool_drain", {"result": payload})):
+            row = phase_metrics({"phase": phase, "rollout_id": 12, **fields})
+            prefix = f"generation/phase/{phase}/lease_cleanup"
+            self.assertEqual(row, {"generation/phase/rollout_id": 12,
+                                   **{f"{prefix}/{key}": value for key, value in cleanup.items()}})
+
     def test_new_episode_table_per_update_uses_existing_run(self):
         run, table = Mock(), Mock(side_effect=[object(), object()])
         tracking = GenerationWandB(run)

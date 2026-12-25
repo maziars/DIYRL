@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 import httpx
 import uvicorn
 
@@ -347,6 +347,7 @@ class MacSGLang:
                 else:
                     self.reload_failed = True
                 raise HTTPException(503, "SGLang could not activate the requested policy") from exc
+            self.trajectories.policy_activated()
             self.active = manifest
             self.cache.retention.activated(manifest.version)
             return {
@@ -531,8 +532,11 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
         return {"version": worker.trajectories.acquire(session, target, available)}
 
     @app.delete("/trajectories/{session}", status_code=204)
-    async def release(session: TrajectoryID) -> None:
-        worker.trajectories.release(session)
+    async def release(session: TrajectoryID) -> Response:
+        released = worker.trajectories.release(session)
+        # A turn may still be finishing after cancellation. Only 204 confirms
+        # that its slot is free. Repeating DELETE is safe in both states.
+        return Response(status_code=204 if released else 202)
 
     @app.post("/trajectories/{session}/generate")
     async def generate_trajectory(session: TrajectoryID, body: dict) -> dict:

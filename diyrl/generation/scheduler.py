@@ -2,9 +2,11 @@
 
 import asyncio
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import re
 from time import monotonic
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -13,6 +15,13 @@ from pydantic import BaseModel, Field
 SESSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}"
 TrajectoryID = Annotated[str, Field(pattern=f"^{SESSION_PATTERN}$")]
 TRAJECTORY_TIMEOUT = 1200
+_ACQUISITION = re.compile(r"^acq-[a-f0-9]{32}-")
+
+
+def acquisition_id(session: str) -> str:
+    """A single-use physical trajectory key. The suffix is only for tracing."""
+    prefix = f"acq-{uuid4().hex}-"
+    return prefix + session[-(96 - len(prefix)):]
 
 
 class RolloutTarget(BaseModel):
@@ -37,6 +46,7 @@ class Lease:
     deadline: float
     request_id: str | None = None
     released: bool = False
+    dispatched: set[str] = field(default_factory=set)
 
 
 class TrajectoryScheduler:
@@ -46,12 +56,27 @@ class TrajectoryScheduler:
         self.slots = slots
         self.timeout = timeout
         self._leases: dict[str, Lease] = {}
+        self._retired: set[str] = set()
         self._changed = asyncio.Event()
+
+    def policy_activated(self) -> None:
+        # The router pins physical registrations to one exact version. Old
+        # PUTs cannot pass policy_lag() once the worker changes policy.
+        if self._leases:
+            raise RuntimeError("Cannot change policy with outstanding leases")
+        self._retired.clear()
+
+    def _retire(self, session: str) -> None:
+        # Only hybrid acquisitions are single use. Legacy session IDs may
+        # be reopened after release.
+        if _ACQUISITION.match(session):
+            self._retired.add(session)
 
     def _reap(self) -> None:
         now = monotonic()
         for session, lease in list(self._leases.items()):
             if lease.request_id is None and (lease.released or now >= lease.deadline):
+                self._retire(session)
                 del self._leases[session]
                 self._changed.set()
 
@@ -62,6 +87,10 @@ class TrajectoryScheduler:
 
     def acquire(self, session: str, target: RolloutTarget, available_policy: str | None) -> str:
         self._reap()
+        if _ACQUISITION.match(session) and target.max_lag != 0:
+            raise HTTPException(409, "Physical acquisitions require an exact policy")
+        if session in self._retired:
+            raise HTTPException(409, "This acquisition has already been released")
         if lease := self._leases.get(session):
             if lease.target != target or lease.released or monotonic() >= lease.deadline:
                 raise HTTPException(409, "Conflicting trajectory lease")
@@ -77,10 +106,13 @@ class TrajectoryScheduler:
         self._leases[session] = Lease(target, available_policy, monotonic() + self.timeout)
         return available_policy
 
-    def release(self, session: str) -> None:
+    def release(self, session: str) -> bool:
+        # DELETE can overtake a timed-out PUT, even if no slot exists yet.
+        self._retire(session)
         if lease := self._leases.get(session):
             lease.released = True
             self._reap()
+        return session not in self._leases
 
     @contextmanager
     def turn(self, session: str, request_id: str):
@@ -89,6 +121,10 @@ class TrajectoryScheduler:
             raise HTTPException(409, "Trajectory lease is unavailable")
         if lease.request_id is not None:
             raise HTTPException(409, "Trajectory already has a generation request")
+        if _ACQUISITION.match(session):
+            if request_id in lease.dispatched:
+                raise HTTPException(409, "Generation request was already dispatched")
+            lease.dispatched.add(request_id)
         lease.request_id = request_id
         try:
             yield lease.version
