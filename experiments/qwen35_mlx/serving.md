@@ -47,7 +47,7 @@ python3 experiments/qwen35_mlx/prefix_gate.py results/matrix.json --grid 512 \
 
 Run the matrix on the serving machine to hash its local checkpoint. A strict gate compares sampled and queried token scores on matched prefixes and requires a real cache hit. Similarity across hardware is a separate comparison and can be measured with `--other` and `--other-grid`. [Matrix](prefix_matrix.py) · [Acceptance checks](prefix_gate.py) · [Native MLX probe](native_probe.py)
 
-## v0.3.0 development probes
+## v0.3.0 validation probes
 
 Use a disposable local cache on the same volume as the two BF16 model directories. These probes hard-link their input files and write native logs to the per-host log directory. Both checkpoints must have the same config and tokenizer and different weights. Use a fresh cache directory and a fresh run per command. Include the checkout and its pinned Dressage package on the Python path.
 

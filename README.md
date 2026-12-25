@@ -4,11 +4,11 @@ Train agentic LLMs in ALFWorld on one or two NVIDIA DGX Sparks, optionally with 
 
 ## What's new
 
-**v0.3.0 is in development.** The Mac worker can reclaim recurrent cache slots, and the router can recover a lost release without replaying a completed turn. You can tune training segment length separately from the CP=1 pack budget. On one or two Sparks, [zero-gradient skipping](docs/v0.3.0-upgrade.md#zero-gradient-skipping) can save learner work while preserving prompt groups and loss normalization. It supports data and context parallelism.
+**[v0.3.0](https://github.com/maziars/DIYRL/releases/tag/v0.3.0)** adds [zero-gradient skipping](docs/v0.3.0-upgrade.md#zero-gradient-skipping) on one or two Sparks. When the objective permits it, the learner skips segments with no gradient while keeping every rollout in its prompt group and the original loss normalization. With two data-parallel Sparks, DIYRL balances the remaining work across both learners.
 
-[What's changed and how to upgrade](docs/v0.3.0-upgrade.md) · [Choosing 32, 48 or 64 Mac slots](docs/v0.3.0-results.md#choosing-32-48-or-64) · [Remaining work](docs/v0.3.0-plan.md)
+You can now set the training segment limit separately from the per-GPU packing budget. On a Mac, Qwen3.5 can reuse more cached prefixes under memory pressure. The router also retries lost slot releases without repeating a completed generation.
 
-**[v0.2.0](https://github.com/maziars/DIYRL/releases/tag/v0.2.0) is the current release.** It added [long-context Qwen3.5-4B training on two Sparks](docs/long-context.md) and moved the Spark adaptations into DIYRL so it can use pinned upstream Slime and Dressage. The setup below uses this release.
+[Upgrade from v0.2.0](docs/v0.3.0-upgrade.md) · [Training and resume checks](docs/v0.3.0-results.md#learner-correctness) · [Choosing 32, 48 or 64 Mac slots](docs/v0.3.0-results.md#choosing-32-48-or-64) · [Changelog](CHANGELOG.md)
 
 ## Choose your hardware
 
@@ -30,10 +30,10 @@ A single Spark can run the full recipe on its own. To match the network setup we
 
 ## First run
 
-Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. The v0.2.0 trainer took **41 min 07 s** to build and load on a Spark with an empty BuildKit cache. Docker reported **26.7 GiB** for the image. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
+Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. You can reuse a working v0.2.0 image with the v0.3.0 checkout mounted. The v0.2.0 trainer took **41 min 07 s** to build and load on a Spark with an empty BuildKit cache. Docker reported **26.7 GiB** for the image. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
 
 ```bash
-git clone --branch v0.2.0 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
+git clone --branch v0.3.0 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
 cd DIYRL
 export BUILDX_BUILDER=diyrl-build
 docker buildx inspect "$BUILDX_BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDX_BUILDER" --driver docker-container
@@ -55,7 +55,7 @@ Omit `--run` to preview the trainer command. Inside a container launched by `rl-
 
 On success, `train/latest_checkpointed_iteration.txt` contains `2`. The sampled trajectories are in `rollouts/`, and `policies/rollout-2/` contains the HF export for inference. To continue learning, pass the complete native `train/` directory to `--resume-from` and choose a fresh output directory. A two-rank checkpoint needs shards from both Sparks. The 4B recipes also restore the saved prompt position. [Resume command](recipes/README.md#inspect-and-resume)
 
-The release checks exercise both a fresh start from the public BF16 model and a continuation from an optimizer checkpoint on shared storage. The release notes give the measured build time, the exact trainer image ID and the results for one and two Sparks. [Source-build results](https://github.com/maziars/DIYRL/releases/tag/v0.2.0) · [How resume is checked](docs/qualification.md#clean-install-and-optimizer-resume)
+The [v0.3.0 checks](docs/v0.3.0-results.md) cover training, policy refresh and checkpoint resume. The v0.2.0 build record gives the measured build time and local trainer image ID. [Source-build results](https://github.com/maziars/DIYRL/releases/tag/v0.2.0) · [How resume is checked](docs/qualification.md#clean-install-and-optimizer-resume)
 
 ## The full 4B recipe
 

@@ -1,5 +1,9 @@
 # ALFWorld measurements
 
+## v0.3.0 trainer and resume checks
+
+The [v0.3.0 results](v0.3.0-results.md) cover all four starter placements, data-parallel and context-parallel training, optimizer restore and Studio policy changes. [Upgrade instructions](v0.3.0-upgrade.md) cover the existing trainer image and the Mac plugin.
+
 ## v0.2.0 trainer and resume checks
 
 The ARM64 trainer built from a clean clone with an empty BuildKit builder. Both Sparks ran the same Docker image and passed the GB10 packed FlashAttention forward and backward check and the FLA gated normalization checks. DIYRL and its pinned upstream packages came from the mounted checkout. [Dependency audit](upstream.md) · [Build instructions](../release/runtime/README.md)

@@ -1,6 +1,6 @@
 # DIYRL release notes
 
-## v0.3.0 (unreleased)
+## [v0.3.0](https://github.com/maziars/DIYRL/releases/tag/v0.3.0) (2026-12-25)
 
 ### Mac generation during policy updates
 
@@ -19,7 +19,7 @@ In a CPU loopback test with three replies and a 5.23-second proxy stall, v0.2.0 
 
 ### Upgrading from v0.2.0
 
-[Upgrade instructions](docs/v0.3.0-upgrade.md) · [Development measurements](docs/v0.3.0-results.md). The [release plan](docs/v0.3.0-plan.md) tracks work still under evaluation.
+[Upgrade instructions](docs/v0.3.0-upgrade.md) · [Measurements and limits](docs/v0.3.0-results.md) · [Validation checklist](docs/v0.3.0-plan.md)
 
 | If you maintain… | What to do |
 | --- | --- |

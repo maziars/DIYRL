@@ -108,4 +108,4 @@ python3 -u experiments/static_context/qualify_dp.py --budget 32768
 python3 -u experiments/static_context/qualify_dp.py --budget 1024 --evicted 4096 --lengths 777 911 990 1427
 ```
 
-[Development results](../../docs/v0.3.0-results.md) · [Production CLI and compatibility](../../docs/v0.3.0-upgrade.md)
+[Release checks](../../docs/v0.3.0-results.md) · [Production CLI and compatibility](../../docs/v0.3.0-upgrade.md)

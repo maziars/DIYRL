@@ -1,6 +1,6 @@
 # Skipping zero-gradient work across loss reductions
 
-**Implemented in the v0.3.0 development branch, opt-in.** See the [upgrade guide](../../docs/v0.3.0-upgrade.md#zero-gradient-skipping). Use [one Spark, two data-parallel Sparks or two context-parallel Sparks](sparse-parallelism.md), TP=PP=1, one optimizer update per collected batch, sampled behavior logprobs and no preliminary learner scoring pass. Keep the dense schedule as the default and as the reference for every comparison.
+**Available in v0.3.0, opt-in.** See the [upgrade guide](../../docs/v0.3.0-upgrade.md#zero-gradient-skipping). Use [one Spark, two data-parallel Sparks or two context-parallel Sparks](sparse-parallelism.md), TP=PP=1, one optimizer update per collected batch, sampled behavior logprobs and no preliminary learner scoring pass. Keep the dense schedule as the default and as the reference for every comparison.
 
 A zero-advantage trajectory can contribute **zero to the numerator and still count in the denominator**. Select work for the learner only after the objective has assigned weights to the entire update. This saves forward and backward computation on eligible segments. It leaves generation, prompt groups, filtering and the logical training batch unchanged.
 
@@ -40,7 +40,7 @@ Recomputing the global token mean over only the four scored targets gives `9 / 4
 
 ## Contract for integrations
 
-The following contract applies to the development branch.
+The following contract applies to v0.3.0.
 
 - **Objective eligibility.** An opt-in loss adapter identifies its supported objective and reducer together. It must guarantee that omitted terms are identically zero for every learner output and cannot change any retained term. For a pure additive policy gradient, use the final per-token advantage and loss mask. A scalar shortcut requires proof that all owned token advantages match it. Use exact zeros. Reject nonfinite inputs before selection.
 - **Frozen reduction.** Give the adapter the complete update's stable segment indices, rollout and prompt membership, masks, lengths and final advantage metadata. It returns immutable normalization data, the rule for zero denominators and additive weights associated with original indices. The scheduler may select indices but cannot alter weights. No environment-specific names, reward rules, fixed batch sizes or magic denominators belong in DIYRL.
