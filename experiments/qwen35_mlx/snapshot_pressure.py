@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import sys
+
+from fastapi import HTTPException
 from time import monotonic
 from uuid import uuid4
 
@@ -63,6 +65,46 @@ async def trial(args, capacity, reclaim):
         if reclaim:
             assert hits == len(warm) and long_warm[2] >= args.length-512
             assert end["snapshots"]["reclaimed"] and not end["snapshots"]["skipped"]
+        if args.cancel:
+            # Branch from recent real cache hits while competing requests
+            # allocate new checkpoints. Abort by RID and wait for native idle.
+            ids = [uuid4().hex for _ in range(args.slots)]
+            async def branch(i):
+                prefix = count - args.slots + i
+                tokens = [5000 + prefix] + [16, 17, 18, 19] * 128 + [250 + i] * 513
+                try:
+                    await worker.generate(version, dict(input_ids=tokens, rid=ids[i], sampling_params=dict(
+                        max_new_tokens=256, temperature=0, ignore_eos=True)))
+                    return "finished"
+                except HTTPException as error:
+                    if i >= 4 or error.status_code != 502:
+                        raise
+                    return "aborted"
+
+            tasks = [asyncio.create_task(branch(i)) for i in range(args.slots)]
+            try:
+                async with asyncio.timeout(30):
+                    while (await status())["live_requests"] < 4:
+                        await asyncio.sleep(0.05)
+                    await asyncio.gather(*(worker.abort(version, {"rid": rid}) for rid in ids[:4]))
+                outcomes = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            drained = await status()
+            emit("cancel", aborted=outcomes.count("aborted"), state=drained)
+            assert outcomes.count("aborted") == 4 and not drained["live_requests"]
+            assert not worker.in_flight and not worker.admission.unconfirmed
+            next_version = version[:-1] + "2"
+            fresh = await asyncio.to_thread(stage, cache, args.source, next_version, worker.context_length, native)
+            await worker.activate(fresh)
+            version = next_version
+            new = await request(count - 1)
+            assert new[:2] == results[-1][:2] and new[2] == 0
+            assert (await status())["pid"] == initial["pid"]
+            emit("cancel_and_refresh_passed", version=version)
     finally:
         await worker.close()
 
@@ -80,6 +122,7 @@ if __name__ == "__main__":
     parser.add_argument("--slots", type=int, default=32)
     parser.add_argument("--capacities", nargs="+", type=int, default=[128, 256])
     parser.add_argument("--modes", type=int, nargs="+", choices=(0, 1), default=[0, 1])
+    parser.add_argument("--cancel", action="store_true")
     parser.add_argument("--count", type=int, default=320)
     parser.add_argument("--length", type=int, default=66000)
     asyncio.run(run(parser.parse_args()))
