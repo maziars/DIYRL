@@ -15,7 +15,7 @@ In a CPU loopback test with three replies and a 5.23-second proxy stall, v0.2.0 
 - The Qwen3.5 MLX plugin reclaims eligible recurrent snapshots through the radix cache. With 128 slots, a 320-request pressure test went from 217 missed snapshots to zero. The Qwen3.5 Studio starter stays at 32. Mac workers support experimental widths 48 and 64 with automatic memory admission. Spark limits are unchanged.
 - The optional `--offload-timeline-reads` proxy patch keeps large non-draining timeline copies and JSON conversion off the event loop. It leaves the pinned submodule untouched.
 - The 4B CP=1 recipes can size an individual training segment independently of the padded pack on each GPU. Both DP ranks coordinate optimizer residency. The historical 24,576-token defaults are unchanged.
-- In single-update CP=2 RL, `--skip-zero-gradient` can avoid learner computation for zero-contribution segments after full-group advantage calculation. New policy reductions include per-rollout means, fixed divisors and a global token mean. The native reduction remains the default.
+- In single-update RL, `--skip-zero-gradient` works on one Spark and on two Sparks in either DP=2 or CP=2. Set `--kl-loss-coef 0 --entropy-coef 0` for a pure policy objective. Requesting skipping never changes the loss by itself. DP=2 balances contributing segments across both learners. New policy reductions include per-rollout means, fixed divisors and a global token mean. The native reduction remains the default.
 
 ### Upgrading from v0.2.0
 

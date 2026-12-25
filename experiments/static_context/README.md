@@ -94,7 +94,13 @@ python3 experiments/static_context/compare_sparse.py /logs/dense /logs/repeat /l
 python3 experiments/static_context/compare_sparse.py /logs/skipped /logs/resumed --steps 3
 ```
 
-For CP=1 use `qualify_dp.py` with either one or two learners. It initializes a reference-free learner for a direct fixed-input check. The probe partitions the samples explicitly with Slime. The prepared JSONL CLI continues to use CP equal to the number of learners. The last case below uses **two** learners and deliberately forces only one local microbatch over its resident limit. Verify that the other rank follows the same transfer schedule.
+The comparator reads Megatron's global pre-clip L2 norm, reports its ratio and signed difference, and compares sampled gradient coordinates separately. It rejects nonfinite norms and a zero versus nonzero mismatch. Set `--max-norm-relative-error` to gate a comparison at a fraction you have calibrated with dense repeats. A cosine of one alone cannot detect a mis-scaled update.
+
+To check zero-gradient scheduling on one Spark or two data-parallel Sparks, repeat the commands with `--cp-size 1 --one-active 3 --reduction fixed --divisor 8192`. The third update now has one contributing segment. On DP=2 one learner receives only a masked synchronization block. For a fresh-weight check of that case, pass `--one-active 1 --stop 1` to both the dense and skipped run.
+
+For the one-sided spill regression, repeat the three-update DP=2 skipped run with `--eviction auto --resident 1024 --evicted 2048`. The third update should show one 2,048-position pack and one 128-position masked block. Both ranks should log one eviction and one verified reload on that update. These are deliberately small test limits.
+
+For CP=1 budget qualification use `qualify_dp.py` with either one or two learners. It initializes a reference-free learner for a direct fixed-input check. The probe partitions the samples explicitly with Slime. The prepared JSONL CLI continues to use CP equal to the number of learners. The last case below uses **two** learners and deliberately forces only one local microbatch over its resident limit. Verify that the other rank follows the same transfer schedule.
 
 ```bash
 python3 -u experiments/static_context/qualify_dp.py --budget 24576

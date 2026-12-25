@@ -4,7 +4,7 @@ Train agentic LLMs in ALFWorld on one or two NVIDIA DGX Sparks, optionally with 
 
 ## What's new
 
-**v0.3.0 is in development.** The Mac worker can reclaim recurrent cache slots, and the router can recover a lost release without replaying a completed turn. You can tune training segment length separately from the CP=1 pack budget. On two Sparks, an opt-in CP=2 scheduler skips zero-gradient work while preserving the original loss normalization.
+**v0.3.0 is in development.** The Mac worker can reclaim recurrent cache slots, and the router can recover a lost release without replaying a completed turn. You can tune training segment length separately from the CP=1 pack budget. On one or two Sparks, [zero-gradient skipping](docs/v0.3.0-upgrade.md#zero-gradient-skipping) can save learner work while preserving prompt groups and loss normalization. It supports data and context parallelism.
 
 [What's changed and how to upgrade](docs/v0.3.0-upgrade.md) · [Choosing 32, 48 or 64 Mac slots](docs/v0.3.0-results.md#choosing-32-48-or-64) · [Remaining work](docs/v0.3.0-plan.md)
 

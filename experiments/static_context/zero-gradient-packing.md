@@ -1,6 +1,6 @@
 # Skipping zero-gradient work across loss reductions
 
-**Implemented in the v0.3.0 development branch, opt-in.** See the [upgrade guide](../../docs/v0.3.0-upgrade.md#cp2-policy-losses). Start with online RL, static CP=2, DP=TP=PP=1, one optimizer update per collected batch, sampled behavior logprobs and no preliminary learner scoring pass. Keep the dense schedule as the default and as the reference for every comparison.
+**Implemented in the v0.3.0 development branch, opt-in.** See the [upgrade guide](../../docs/v0.3.0-upgrade.md#zero-gradient-skipping). Use [one Spark, two data-parallel Sparks or two context-parallel Sparks](sparse-parallelism.md), TP=PP=1, one optimizer update per collected batch, sampled behavior logprobs and no preliminary learner scoring pass. Keep the dense schedule as the default and as the reference for every comparison.
 
 A zero-advantage trajectory can contribute **zero to the numerator and still count in the denominator**. Select work for the learner only after the objective has assigned weights to the entire update. This saves forward and backward computation on eligible segments. It leaves generation, prompt groups, filtering and the logical training batch unchanged.
 
@@ -58,6 +58,8 @@ For a caller with an existing fixed-divisor objective, keep its advantage comput
 
 ## Integration order
 
+For DP=2, first build a [global schedule](../../diyrl/long_context/dp_schedule.py) from the final scalar advantages and the original masks. Split the full payload using this assignment and recheck every decision on the receiving learner. The CP-only steps below apply when both ranks process the same segments.
+
 1. Use the pinned [Slime actor's postprocessing hook](https://github.com/THUDM/slime/blob/fb42ae456fac8166afb604f13b30d22bb3c75053/slime/backends/megatron_utils/actor.py#L493-L515) after advantage computation. Compose it with [DIYRL's existing hook](../../diyrl/long_context/online.py). Keep the original tensors, behavior scores, rollout identities, provenance and logical batch sizes.
 2. Compute an eligibility bit per segment. When token advantages are sharded, combine rank-local contributions with a logical OR across CP ranks. Count full replicated masks once. Verify original IDs, segment order, normalizers, retained indices and final packs on both ranks before mutating the schedule. Coordinate validation errors so neither rank enters model collectives alone.
 3. Reuse the [budget planner](../../diyrl/long_context/packing.py). Only its temporary schedule uses the number of retained logical rollouts. Map indices back to the original partition. Slime already holds references to the iterator and microbatch-count lists. Update them together in place or rebuild all consumers consistently. Preserve the existing schedule when all segments contribute.
@@ -67,8 +69,8 @@ For a caller with an existing fixed-divisor objective, keep its advantage comput
 ## Acceptance tests
 
 - [x] Use an independent dense calculation for every reduction, then compare dense, repacked-only and skipped schedules. Include repeated and noncontiguous rollout IDs, unequal prompt groups, masked subsegments, mixed-sign and tiny nonzero advantages, one-sided CP targets and scored failures. Split a rollout across packs and change pack order. Verify every surviving token's weight.
-- [ ] Exercise undeclared and incompatible objectives, data-dependent reductions, invalid values and intentional rank disagreement. Require a documented dense fallback or a coordinated error as appropriate. No rank may silently select a different schedule.
-- [ ] Test a contributing update, an all-zero update, then another contributing update. Compare pre-clip gradient cosine and relative L2 error, clipping, parameters, both Adam moments, scheduler counters and the first update after checkpoint resume. Use repeated BF16 controls and test optimizer-resident and evicted cases.
+- [x] Exercise undeclared and incompatible objectives, data-dependent reductions, invalid values and intentional rank disagreement. Require a documented dense fallback or a coordinated error as appropriate. No rank may silently select a different schedule.
+- [x] Test a contributing update, an all-zero update, then another contributing update. Compare the full pre-clip gradient norm and its ratio as well as sampled gradient cosine and relative L2 error, clipping, parameters, both Adam moments, scheduler counters and the first update after checkpoint resume. Use repeated BF16 controls and test optimizer-resident and evicted cases.
 - [x] Check actual forward counts, gradient accumulation and optimizer progress on two Sparks with fixed Qwen3.5-4B inputs. Use [correctness comparisons](../../docs/v0.3.0-results.md#learner-correctness) rather than a speed requirement.
 - [ ] Keep collection metrics over all rollouts. Report active and collected rollouts, segments, targets, processed positions, zero-advantage and fully masked counts with overlap. Give each diagnostic its own numerator, denominator and scored coverage. Omit unavailable learner diagnostics on padding-only updates.
-- [ ] Publish synthetic examples, compatibility limits and a migration guide. A downstream caller should be able to keep its own advantage and loss functions, replace only its scheduling patch, and compare one dense and one optimized update before switching.
+- [x] Publish synthetic examples, compatibility limits and a migration guide. A downstream caller should be able to keep its own advantage and loss functions, replace only its scheduling patch, and compare one dense and one optimized update before switching.
