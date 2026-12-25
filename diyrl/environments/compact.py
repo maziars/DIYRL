@@ -6,6 +6,12 @@ from dressage.rollout.convert_samples import convert_samples_to_train_data
 
 
 def filter_for_training(converter, args, samples):
+    if limits := getattr(args, "diyrl_dp_limits", None):
+        from diyrl.gb10.dp_packing import validate_segments
+
+        # Reject outside Dressage's episode retry loop, before any forward.
+        validate_segments([len(s.tokens) for s in samples if not s.remove_sample],
+                          min(args.diyrl_segment_limit, limits.maximum))
     training_samples = list(samples)
     original_rewards = {}
     for index, sample in enumerate(samples):

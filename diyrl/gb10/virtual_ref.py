@@ -21,6 +21,7 @@ class ActorBackup:
         # allocating a second BF16 model. Restore validates the fingerprint.
         self._actor = TensorBackuper.create(source_getter, single_tag="actor")
         self._reference = None
+        self._staged_actor = None
         self._regular = TensorBackuper.create(source_getter, single_tag=None)
 
     @property
@@ -46,9 +47,22 @@ class ActorBackup:
         tmp.replace(path)
         logger.info("[virtual-ref] Captured %d frozen reference tensors on rank %d", len(weights), rank)
 
+    def stage_actor(self, directory):
+        if self._staged_actor is not None:
+            raise RuntimeError("A temporary actor is already staged")
+        self._staged_actor = FrozenReference(dict(self._source_getter()), directory)
+
+    def discard_staged_actor(self):
+        if self._staged_actor is not None:
+            self._staged_actor.close()
+            self._staged_actor = None
+
     def restore(self, tag):
         if tag == "actor":
-            self._restore_masters()
+            if self._staged_actor is not None:
+                self._staged_actor.restore(dict(self._source_getter()))
+            else:
+                self._restore_masters()
             return self._actor.restore(tag)
         if tag == "ref" and self._reference is not None:
             self._reference.restore(dict(self._source_getter()))

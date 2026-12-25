@@ -220,4 +220,7 @@ async def generate(args, sample, sampling_params, evaluation=False):
         # singleton may instead spill Adam, or be rejected intact by align().
         args = copy(args)
         args.max_tokens_per_gpu = None
+    elif getattr(args, "diyrl_dp_limits", None):
+        args = copy(args)
+        args.max_tokens_per_gpu = args.diyrl_segment_limit if args.diyrl_overlength == "mask" else None
     return await _generate(args, sample, sampling_params, evaluation=evaluation)

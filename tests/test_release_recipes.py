@@ -293,6 +293,30 @@ class ReleaseRecipesTests(unittest.TestCase):
         cmd = shlex.split(output.getvalue())
         self.assertEqual(cmd[cmd.index("--output") + 1], str(self.root / "staging/diyrl"))
 
+    def test_cp1_pack_budget_is_independent_of_segment_length(self):
+        from diyrl.train import configure_worker_capacity, worker_environment
+
+        for layout in ("one-spark.toml", "two-sparks.toml"):
+            inventory = self.inventory(layout)
+            stock = self.parsed(inventory)
+            self.assertIsNone(stock.dp_limits)
+            default = trainer_command(stock)
+            self.assertEqual(default[default.index("--max-tokens-per-gpu") + 1], "24576")
+            args = self.parsed(inventory, "--resident-tokens-per-gpu", "32768", "--offload-timeline-reads")
+            cmd = trainer_command(args)
+            self.assertEqual(cmd[cmd.index("--max-tokens-per-gpu") + 1], "32768")
+            self.assertTrue(args.offload_timeline_reads)
+            configure_worker_capacity(args)
+            env = worker_environment(args)
+            self.assertEqual(env["DIYRL_SEGMENT_LIMIT"], "24576")
+            self.assertEqual(env["DIYRL_OVERLENGTH"], "mask")
+            self.assertEqual(args.context_length, stock.context_length)
+            args = self.parsed(inventory, "--evicted-tokens-per-gpu", "66560",
+                               "--max-training-sequence-length", "66000")
+            self.assertEqual(args.dp_limits.pack_limit, 24576)
+            self.assertEqual(args.dp_limits.maximum, 66560)
+            self.assertEqual(args.overlength_policy, "reject")
+
 
 if __name__ == "__main__":
     unittest.main()

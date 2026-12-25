@@ -14,7 +14,11 @@ def main():
     spec.loader.exec_module(driver)
     # This binding is private to the isolated entry module.
     driver.create_training_models = partial(driver.create_training_models, actor_cls=SparkActor)
-    driver.train(driver.parse_args())
+    from diyrl.long_context.online import configure
+
+    args = driver.parse_args()
+    configure(args)
+    driver.train(args)
 
 
 if __name__ == "__main__":

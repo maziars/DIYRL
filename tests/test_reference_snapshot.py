@@ -61,3 +61,30 @@ class ReferenceSnapshotTests(unittest.TestCase):
                 ref.verify_live({"layer": tensor})
             ref.restore({"layer": tensor})
             self.assertEqual(tensor.tolist(), [7, 9])
+
+
+class StagedActorTests(unittest.TestCase):
+    def test_staged_actor_across_reference_switch_without_masters(self):
+        from unittest.mock import Mock
+        from diyrl.gb10.virtual_ref import ActorBackup
+
+        backup = ActorBackup.__new__(ActorBackup)
+        backup._staged_actor = None
+        backup._actor = Mock()
+        backup._restore_masters = Mock(side_effect=AssertionError("read evicted FP32 masters"))
+        live = torch.tensor([1., -2., 0.25], dtype=torch.bfloat16)
+        original = live.clone()
+        backup._source_getter = lambda: {"layer": live}
+        with TemporaryDirectory() as tmp:
+            backup.stage_actor(Path(tmp))
+            try:
+                live.zero_()
+                backup.restore("actor")
+                self.assertTrue(torch.equal(live, original))
+                backup._actor.restore.assert_called_once_with("actor")
+                backup._staged_actor._file.truncate(1)
+                with self.assertRaises(OSError):
+                    backup.restore("actor")
+            finally:
+                backup.discard_staged_actor()
+            self.assertIsNone(backup._staged_actor)

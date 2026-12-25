@@ -253,7 +253,8 @@ def train(args) -> None:
         if hybrid:
             actor = PhaseGroup(actor)
             actor.defer_optimizer_reload = (
-                getattr(args, "diyrl_static_context", False) and args.diyrl_budgets.policy != "never"
+                (getattr(args, "diyrl_static_context", False) and args.diyrl_budgets.policy != "never")
+                or (getattr(args, "diyrl_dp_limits", None) is not None and args.diyrl_dp_limits.policy != "never")
             )
         if args.num_rollout <= args.start_rollout_id:
             raise ValueError("The run must include an iteration after the initialized checkpoint")

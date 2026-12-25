@@ -15,6 +15,15 @@ logger = logging.getLogger(__name__)
 
 def configure(args):
     if args.context_parallel_size != 2:
+        if "DIYRL_DP_LIMITS" in os.environ:
+            import json
+            from diyrl.gb10.dp_packing import Limits
+
+            args.diyrl_dp_limits = Limits(**json.loads(os.environ["DIYRL_DP_LIMITS"]))
+            args.diyrl_segment_limit = int(os.environ["DIYRL_SEGMENT_LIMIT"])
+            args.diyrl_overlength = os.environ["DIYRL_OVERLENGTH"]
+            if args.diyrl_dp_limits.pack_limit != args.max_tokens_per_gpu:
+                raise ValueError("Inconsistent CP=1 scheduling limits")
         return
     if not (
         args.use_rollout_logprobs

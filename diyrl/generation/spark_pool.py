@@ -142,6 +142,9 @@ class SparkPhaseSwap:
     def enter_training(self, actor, rollout_id, record):
         self._release(rollout_id, record)
         started = monotonic()
+        if getattr(actor, "defer_optimizer_reload", False) is True:
+            record("spark_optimizer_reload_deferred", started, rollout_id)
+            return
         ranks = actor.phaseswap_reload()
         if any(result is not None for result in ranks):
             record("spark_optimizer_reload", started, rollout_id, ranks=ranks)

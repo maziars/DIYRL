@@ -90,17 +90,15 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--router-port", type=int, default=30000)
     parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--offload-timeline-reads", action="store_true", help="Render explicit non-draining timelines off the proxy loop")
-    options.add_options(parser)
+    options.online_options(parser)
     args = parser.parse_args()
     if args.context_parallel_size == 2:
         if args.model != QWEN35_4B or args.trainer_nodes != 2 or args.entropy_coef or args.fixed_batches:
             parser.error("Static CP requires two Sparks, Qwen3.5-4B, online rollouts and zero entropy coefficient")
-        try:
-            options.budgets(args)
-        except ValueError as exc:
-            parser.error(str(exc))
-    elif (args.pg_reducer or args.gdn != "heads" or options.budgets(args) != options.Budgets()):
-        parser.error("Long-context budgets, eviction and loss settings require --context-parallel-size 2")
+    try:
+        options.resolve_online(args, PROFILES[args.model])
+    except ValueError as exc:
+        parser.error(str(exc))
     args.async_rollout = args.rollout_mode == "async"
     if args.spark_generation_slots is None:
         args.spark_generation_slots = 4 if args.trainer_nodes == 2 and not args.generation_worker else 0
@@ -257,7 +255,7 @@ def trainer_command(args: argparse.Namespace) -> list[str]:
     profile = PROFILES[args.model]
     model_args = slime_model_arguments(SLIME, args.model)
     cp = getattr(args, "context_parallel_size", 1)
-    limit = profile.max_tokens_per_gpu
+    limit = args.dp_limits.pack_limit if getattr(args, "dp_limits", None) else profile.max_tokens_per_gpu
     if cp == 2:
         model_args = options.model_args(model_args)
         limit = options.budgets(args).pack_limit
@@ -419,6 +417,10 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
                            DIYRL_EVICTED_TOKENS=str(args.evicted_tokens_per_gpu),
                            DIYRL_OPTIMIZER_EVICTION=args.optimizer_eviction,
                            CHUNKED_LOGPROB_CHUNK_SIZE="128", USE_VIRTUAL_REF="0")
+    if getattr(args, "dp_limits", None):
+        environment.update(DIYRL_DP_LIMITS=json.dumps(vars(args.dp_limits)),
+                           DIYRL_SEGMENT_LIMIT=str(args.max_training_sequence_length),
+                           DIYRL_OVERLENGTH=args.overlength_policy)
     if args.environment_root:
         environment.update(
             DIYRL_ENVIRONMENT_ROOT=str(args.environment_root),

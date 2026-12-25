@@ -19,6 +19,8 @@ class SparkActor(upstream.MegatronTrainRayActor):
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
         # The pinned actor constructs its backuper inline, before loading the
         # reference. Scope the factory to that call in this single-actor worker.
+        if getattr(args, "diyrl_dp_limits", None):
+            compat.check_learner()
         compat.check(compat.ACTOR, upstream)
         compat.check("slime/utils/tensor_backper.py")
         if role != "actor" or args.offload_train or args.keep_old_actor or with_opd_teacher:
@@ -48,6 +50,10 @@ class SparkActor(upstream.MegatronTrainRayActor):
             install()
             _install_passthrough(self.model, required=True)
             self.phase_swap = OptimizerSwap(Path(os.environ["LOG_DIR"]) / "phase-swap" / f"rank-{args.rank}")
+        elif getattr(args, "diyrl_dp_limits", None):
+            from .optimizer_swap import OptimizerSwap
+
+            self.phase_swap = OptimizerSwap(Path(os.environ["LOG_DIR"]) / "phase-swap" / f"rank-{args.rank}")
         self.restore_masters()
         self._active_model_tag = "actor"
         self.weights_backuper.backup("actor")
@@ -62,13 +68,27 @@ class SparkActor(upstream.MegatronTrainRayActor):
 
     def _switch_model(self, target_tag):
         if self._active_model_tag != target_tag:
-            super()._switch_model(target_tag)
+            if getattr(self.args, "diyrl_dp_limits", None) and getattr(self, "phase_swap", None) and self.phase_swap.evicted:
+                from slime.utils.distributed_utils import get_gloo_group
+                from diyrl.long_context.step import validated
+
+                # A bad local snapshot must stop both ranks before either
+                # enters a reference or training forward.
+                switch = super()._switch_model
+                validated(lambda: (switch(target_tag), target_tag), get_gloo_group())
+            else:
+                super()._switch_model(target_tag)
 
     def train_actor(self, rollout_id, rollout_data, external_data=None):
         if getattr(self.args, "diyrl_static_context", False):
             from diyrl.long_context.online import training_window
 
             with training_window(self):
+                return super().train_actor(rollout_id, rollout_data, external_data)
+        if getattr(self.args, "diyrl_dp_limits", None):
+            from .dp_packing import training_window
+
+            with training_window(self, rollout_data):
                 return super().train_actor(rollout_id, rollout_data, external_data)
         if not os.environ.get("DIYRL_FIXED_BATCHES"):
             return super().train_actor(rollout_id, rollout_data, external_data)

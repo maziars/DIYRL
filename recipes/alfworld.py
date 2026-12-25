@@ -71,11 +71,12 @@ def command(args, inventory):
            "--hf-checkpoint", str(hf), "--megatron-checkpoint", str(megatron),
            "--prompt-data", str(data / "train.jsonl"), "--environment-root", str(data / "alfworld_data"),
            "--last-iteration", str(args.last_iteration), "--output", str(args.output)]
+    static = args.context_parallel_size == 2
+    options.resolve_online(args, PROFILES[args.model])
     if args.offload_timeline_reads:
         cmd.append("--offload-timeline-reads")
-    static = args.context_parallel_size == 2
-    limits = options.budgets(args)
     if static:
+        limits = options.budgets(args)
         if nodes != 2 or args.model != QWEN35_4B:
             raise ValueError("Static context training requires the two-Spark Qwen3.5-4B recipe")
         cmd.extend(["--context-parallel-size", "2", "--resident-tokens-per-gpu", str(limits.resident),
@@ -83,8 +84,11 @@ def command(args, inventory):
                     "--gdn", args.gdn])
         if args.pg_reducer:
             cmd.extend(["--pg-reducer", args.pg_reducer])
-    elif limits != options.Budgets() or args.gdn != "heads" or args.pg_reducer:
-        raise ValueError("Long-context options require --context-parallel-size 2")
+    elif args.dp_limits:
+        limits = args.dp_limits
+        cmd.extend(["--max-training-sequence-length", str(args.max_training_sequence_length),
+                    "--overlength-policy", args.overlength_policy, "--resident-tokens-per-gpu", str(limits.resident),
+                    "--evicted-tokens-per-gpu", str(limits.evicted), "--optimizer-eviction", limits.policy])
     short_4b = args.smoke and args.model in (QWEN3, QWEN35_4B)
     disk = slots > 0 and adapters[0] == "disk-sidecar"
     if disk:
@@ -140,7 +144,7 @@ def main(argv=None):
     parser.add_argument("--wandb-project", help="Enable online W&B logging in this project")
     parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--offload-timeline-reads", action="store_true", help="Render explicit non-draining timelines off the proxy loop")
-    options.add_options(parser)
+    options.online_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-command", action="store_true", help="Print the shell-quoted trainer command (default)")
     mode.add_argument("--run", action="store_true", help="Launch the printed command in this Python environment")

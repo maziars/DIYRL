@@ -24,7 +24,7 @@ from .step import train_step, validated
 
 
 def initialize(
-    hf, release, output, *, updates, resume=None, gdn="heads", lr=1e-6, reducer=None, memory_gib=94
+    hf, release, output, *, updates, resume=None, gdn="heads", lr=1e-6, reducer=None, memory_gib=94, cp_size=None
 ):
     from slime.backends.megatron_utils import model
     from slime.backends.megatron_utils.arguments import (
@@ -37,6 +37,10 @@ def initialize(
 
     compat.check_learner()
     world = int(os.environ["WORLD_SIZE"])
+    if cp_size is None:
+        cp_size = world
+    if cp_size not in (1, world):
+        raise ValueError("Expected CP=1 or CP=world size")
     if world not in (1, 2) or updates <= 0 or not 0 < memory_gib or not lr > 0:
         raise ValueError("Expected one or two ranks and positive updates, memory and learning rate")
     device = int(os.environ["LOCAL_RANK"])
@@ -48,7 +52,7 @@ def initialize(
 
     def check_inputs():
         identity = preflight(resume or release, Path(output) / "train", resume=resume is not None)
-        return None, (identity, world, updates, gdn, lr, reducer)
+        return None, (identity, world, updates, gdn, lr, reducer, cp_size)
 
     validated(check_inputs, group)
     root = Path(__file__).resolve().parents[2] / "upstream/slime"
@@ -74,7 +78,7 @@ def initialize(
         "--actor-num-nodes",
         str(world),
         "--context-parallel-size",
-        str(world),
+        str(cp_size),
         "--train-iters",
         str(updates),
         "--num-rollout",
@@ -82,6 +86,9 @@ def initialize(
         "--lr",
         str(lr),
     ]
+    if cp_size != world:
+        flags[flags.index("--global-batch-size") + 1] = str(world)
+        flags[flags.index("--rollout-batch-size") + 1] = str(world)
     if resume is None:
         flags += ["--no-load-optim", "--no-load-rng", "--finetune"]
     else:
@@ -125,6 +132,8 @@ class Trainer:
     def update(self, rows, objective, budgets=Budgets(), *, notify=lambda *_a, **_k: None):
         from slime.backends.megatron_utils.data import get_data_iterator
 
+        if self.args.context_parallel_size != dist.get_world_size():
+            raise ValueError("Prepared updates require CP=world size. DP experiments must partition explicitly.")
         if not self.healthy:
             raise RuntimeError("Previous update failed. Resume from a completed checkpoint.")
         from slime.utils.distributed_utils import get_gloo_group
