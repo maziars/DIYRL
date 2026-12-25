@@ -139,3 +139,35 @@ class SegmentPolicyTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["processed"], [([0] * 4, 0.), ([1], 1.)])
             self.assertEqual(data["raw_reward"], [1., 1.])
             self.assertEqual(clipped.reward, 1.)
+
+
+class DPPreflightTests(unittest.TestCase):
+    def test_rank_disagreement_and_failed_optimizer_stop_before_scoring(self):
+        from diyrl.gb10.dp_packing import Limits, preflight
+
+        args = SimpleNamespace(context_parallel_size=1, tensor_model_parallel_size=1,
+                               pipeline_model_parallel_size=1, data_pad_size_multiplier=128,
+                               use_distributed_optimizer=True, overlap_param_gather=False,
+                               overlap_grad_reduce=False, global_batch_size=2)
+        rows = dict(micro_batch_indices=[[0]], total_lengths=[128], num_microbatches=[1], global_batch_sizes=[2])
+        swap = SimpleNamespace(resident=True, evicted=False)
+        limits = Limits(128, 256, "auto")
+
+        def gather(reports, report, group):
+            reports[0] = report
+            if report[0]:
+                reports[1] = report
+            else:
+                identity = list(report[1])
+                identity[3] = not identity[3]
+                reports[1] = (None, tuple(identity), report[2])
+
+        with patch("torch.distributed.get_world_size", return_value=2), \
+                patch("torch.distributed.all_gather_object", side_effect=gather):
+            with self.assertRaisesRegex(RuntimeError, "DP ranks disagree"):
+                preflight(args, rows, limits, swap, None, reference=True)
+            with self.assertRaisesRegex(ValueError, "logical update size"):
+                preflight(args, {**rows, "global_batch_sizes": [1]}, limits, swap, None)
+            swap.resident = False
+            with self.assertRaisesRegex(ValueError, "Invalid optimizer"):
+                preflight(args, rows, limits, swap, None)
