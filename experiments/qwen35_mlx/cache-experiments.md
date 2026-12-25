@@ -193,3 +193,14 @@ Run the following against an idle, disposable native MLX server with the 512-tok
 ```bash
 python3 experiments/qwen35_mlx/mlx_completion_probe.py --url http://127.0.0.1:30000
 ```
+
+## TODO when the Mac Studio is idle
+
+The [MLX serving profile](../../diyrl/generation/qwen35_serving.py) caps concurrency at 32 because we have verified fixed decode widths of 16 and 32. We have yet to measure the Studio's throughput ceiling.
+
+- [ ] Reserve an idle Studio and use a disposable worker. Reproduce the 32-slot baseline, then compare **32 versus 64**. Test 48, 96 and 128 as memory permits. Enable wider batches only in an experimental MLX profile. Verify the live decode width and slot count at startup and after reload. Keep the released limits unchanged during testing.
+- [ ] Hold the BF16 Qwen3.5-4B checkpoint, tokenizer, patched SGLang version, 512-token prefill and reuse intervals, prefix caching and `--max-total-tokens auto` fixed. Repeat the eight-prompt × eight-trajectory replay above with empty and primed caches in both run orders. For saturation tests, queue several waves of independent prompt groups so even 128 slots can refill per trajectory.
+- [ ] Replay mixed-length histories up to 66,000 tokens with short generated actions and recorded observations. Test prompt plus maximum output at 65,535, 65,536, 65,537 and 66,000 positions. Verify that private KV reservations rise from 2 to 4 GiB above 65,536. Record actual active requests, padded rows, queue time and cache hits.
+- [ ] Compare greedy IDs and selected-token logprobs against width 32 at identical histories under light, partial and full load. Use [prefix_matrix.py](prefix_matrix.py) and [prefix_gate.py](prefix_gate.py) to verify real prefix hits and cold versus warm agreement. Report p99 and maximum absolute score gaps.
+- [ ] Run the [one-token cleanup check](#regression-for-one-token-requests) on the idle worker at each width. Then test cancellations under sustained load and drain before an in-place policy refresh. Verify private buffers drain, the scheduler PID stays fixed, the new version serves and old prefixes miss.
+- [ ] Publish generated tokens/s, completed trajectories/hour, p50 and p95 latency, GPU utilization, peak and steady RAM, swap, retries and timeouts. Recommend a wider profile only if it passes correctness checks, retains memory headroom and repeatedly completes more trajectories per hour.

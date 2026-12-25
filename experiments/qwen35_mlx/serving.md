@@ -18,6 +18,8 @@ The worker checks the live pool size and slot count on startup and after each po
 
 The worker frees completed private caches after publishing their reusable prefix. Overlap and synchronous scheduling have separate completion hooks. A failure to connect or acquire a connection returns the reservation immediately. If delivery is uncertain, the worker keeps the reservation until a verified native drain and policy reload. Check `unconfirmed_requests` if requests start queuing after connection failures.
 
+The Qwen3.5 MLX worker uses a fixed decode width of 16 for 1–16 slots and 32 for 17–32 slots. See the [Studio checklist for testing higher concurrency](cache-experiments.md#todo-when-the-mac-studio-is-idle).
+
 ## Why the prefill and reuse intervals match
 
 A 512-token block specifies how many **input** positions a normal full prefill forward processes. The last forward may be shorter. A reusable checkpoint contains the recurrent state, convolution history and corresponding full-attention KV prefix. A warm request can skip complete forwards. It still processes the uncached suffix and privately decodes the action. The setting does not limit the action length, the number of active trajectories or the size of the overall cache.
