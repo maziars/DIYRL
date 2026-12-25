@@ -87,6 +87,9 @@ def tito_app(
     model: str = QWEN35, context_length: int | None = None,
     partial_rollout: bool = False, max_partial_rollout_preempts: int | None = None,
 ):
+    from .timeline import verify_import
+
+    verify_import()
     profile = PROFILES[model]
     tool_backend = "local" if local_parsers or profile.tool_call_type else "sglang_api"
     reasoning_backend = "local" if local_parsers and profile.reasoning_type else "sglang_api"

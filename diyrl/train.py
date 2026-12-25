@@ -89,6 +89,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--proxy-port", type=int, default=18080)
     parser.add_argument("--router-port", type=int, default=30000)
     parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--offload-timeline-reads", action="store_true", help="Render explicit non-draining timelines off the proxy loop")
     options.add_options(parser)
     args = parser.parse_args()
     if args.context_parallel_size == 2:
@@ -690,14 +691,17 @@ def run(args: argparse.Namespace) -> int:
     start_proxy = proxy_command(args)
     (args.output / "run.json").write_text(
         json.dumps({
+            "offload_timeline_reads": args.offload_timeline_reads,
             "trainer": command, "proxy": start_proxy, "ray_runtime": runtime, "job_id": submission_id,
         }, indent=2) + "\n"
     )
     proxy_log = args.output / "proxy.log"
-    with proxy_log.open("w") as stream:
+    from diyrl.gb10.timeline import proxy_env
+
+    with proxy_env(worker_env, DRESSAGE, args.offload_timeline_reads) as proxy_vars, proxy_log.open("w") as stream:
         proxy = subprocess.Popen(
             start_proxy,
-            cwd=args.output, env={**os.environ, **worker_env}, stdout=stream, stderr=subprocess.STDOUT,
+            cwd=args.output, env={**os.environ, **proxy_vars}, stdout=stream, stderr=subprocess.STDOUT,
         )
         try:
             wait_for_proxy(proxy, worker_env["DRESSAGE_PROXY_URL"], proxy_log)

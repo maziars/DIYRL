@@ -71,6 +71,8 @@ def command(args, inventory):
            "--hf-checkpoint", str(hf), "--megatron-checkpoint", str(megatron),
            "--prompt-data", str(data / "train.jsonl"), "--environment-root", str(data / "alfworld_data"),
            "--last-iteration", str(args.last_iteration), "--output", str(args.output)]
+    if args.offload_timeline_reads:
+        cmd.append("--offload-timeline-reads")
     static = args.context_parallel_size == 2
     limits = options.budgets(args)
     if static:
@@ -137,6 +139,7 @@ def main(argv=None):
     parser.add_argument("--resume-prompt-sha256", help="Original prompt SHA-256 for a historical checkpoint without a saved cursor")
     parser.add_argument("--wandb-project", help="Enable online W&B logging in this project")
     parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--offload-timeline-reads", action="store_true", help="Render explicit non-draining timelines off the proxy loop")
     options.add_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-command", action="store_true", help="Print the shell-quoted trainer command (default)")
