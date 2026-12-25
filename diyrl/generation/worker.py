@@ -97,13 +97,16 @@ class MacSGLang:
     def __init__(
         self, cache: CheckpointCache, python: Path, slots: int, context_length: int, timeout: float, *,
         prefix_cache: bool = False, max_total_tokens: int | None = None, trajectory_timeout: float = TRAJECTORY_TIMEOUT,
-        qwen35_prefill_block: int | None = None,
+        qwen35_prefill_block: int | None = None, recurrent_slots: int | None = None,
     ):
         self.cache = cache
         self.python = python
         self.slots = slots
         self.context_length = context_length
         self.timeout = timeout
+        if recurrent_slots is not None and (qwen35_prefill_block is None or recurrent_slots < slots * 4):
+            raise ValueError("Recurrent slots require the Qwen3.5 profile and at least four slots per request")
+        self.recurrent_slots = recurrent_slots
         self.qwen35_prefill_block = qwen35_prefill_block
         self.prefix_cache = prefix_cache or qwen35_prefill_block is not None
         if qwen35_prefill_block is not None:
@@ -159,10 +162,12 @@ class MacSGLang:
             check_model(path)
             flags, settings = cache_options("mlx", self.qwen35_prefill_block, self.slots)
             env.update(settings)
+            if self.recurrent_slots is not None:
+                flags.extend(["--max-mamba-cache-size", str(self.recurrent_slots)])
             recycle = env.setdefault("SGLANG_MLX_CACHE_LIMIT_GB", "4")
             if self.max_total_tokens is None:
                 capacity = await asyncio.to_thread(
-                    mlx_capacity.profile, self.python, path, manifest.context_length, self.slots, recycle,
+                    mlx_capacity.profile, self.python, path, manifest.context_length, self.slots, recycle, self.recurrent_slots,
                 )
                 self.capacity = capacity
                 budget = capacity.shared
@@ -211,6 +216,11 @@ class MacSGLang:
         ):
             raise RuntimeError("The live MLX runner did not activate the requested Qwen3.5 cache profile")
         if self.qwen35_prefill_block is not None:
+            snapshots = plugin.get("snapshots", {})
+            expected = os.environ.get("DIYRL_MLX_SNAPSHOT_RECLAIM", "1") == "1"
+            if (not snapshots.get("installed") or snapshots.get("enabled") is not expected
+                    or snapshots.get("capacity") != (self.recurrent_slots or 4 * self.slots)):
+                raise RuntimeError(f"Unverified MLX snapshot pool: {plugin.get('snapshots')}")
             max_input = plugin.get("max_input_tokens")
             max_context = plugin.get("max_context_tokens")
             if not (type(max_input) is int and type(max_context) is int
@@ -563,6 +573,7 @@ def main() -> None:
     parser.add_argument("--slots", type=int, default=2)
     parser.add_argument("--context-length", type=int, default=PROFILE_CONTEXT_LENGTH)
     parser.add_argument("--enable-prefix-cache", action="store_true")
+    parser.add_argument("--recurrent-slots", type=int, help="Qwen3.5 MLX snapshot pool, default 4 per request")
     parser.add_argument("--qwen35-prefill-block", type=int, help="Enable the patched Qwen3.5 hybrid prefix cache at this block size")
     parser.add_argument("--max-total-tokens", type=token_budget,
                         help="Shared KV pool. Default auto sizes Qwen3.5 and gates private KV, dense models use slots × context.")
@@ -582,6 +593,7 @@ def main() -> None:
         args.slots, args.context_length, args.timeout,
         prefix_cache=args.enable_prefix_cache, max_total_tokens=args.max_total_tokens,
         trajectory_timeout=args.trajectory_timeout, qwen35_prefill_block=args.qwen35_prefill_block,
+        recurrent_slots=args.recurrent_slots,
     )
     uvicorn.run(create_app(worker, args.token_file.expanduser().read_text().strip()), host=args.host, port=args.port)
 

@@ -32,13 +32,16 @@ class Capacity:
     private: int
 
 
-def plan(*, available: int, metal: int, weights: int, recycle: int, context: int, slots: int) -> Capacity:
+def plan(*, available: int, metal: int, weights: int, recycle: int, context: int, slots: int,
+         recurrent_slots: int | None = None) -> Capacity:
     """Estimate once at startup. Leave a quarter for the OS, other allocations and temporary activations."""
     if min(available, metal, weights, context, slots) <= 0 or recycle < 0:
         raise ValueError("Invalid MLX memory or model size")
-    # Reserve two model copies for in-place refresh. At most four native
-    # auxiliary slots and a private live state per concurrent request.
-    remaining = min(available, metal) * 3 // 4 - 2 * weights - recycle - slots * 5 * _STATE_BYTES
+    # Reserve two model copies, every shared snapshot, and one live state per request.
+    snapshots = slots * 4 if recurrent_slots is None else recurrent_slots
+    if snapshots < slots * 4:
+        raise ValueError("MLX requires at least four recurrent slots per request")
+    remaining = min(available, metal) * 3 // 4 - 2 * weights - recycle - (slots + snapshots) * _STATE_BYTES
     # Shared KV, private KV, transient radix writes and contiguous-cache growth.
     positions = remaining // (4 * _KV_BYTES)
     shared = min(context * slots, positions // 512 * 512)
@@ -47,7 +50,8 @@ def plan(*, available: int, metal: int, weights: int, recycle: int, context: int
     return Capacity(shared, min(positions, slots * private_tokens(context)))
 
 
-def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str) -> Capacity:
+def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str,
+            recurrent_slots: int | None = None) -> Capacity:
     """Query Metal in the serving environment, which may differ from the controller's environment."""
     config = json.loads((path / "config.json").read_text())
     text = config.get("text_config", config)
@@ -60,7 +64,8 @@ def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str
     available, metal = map(int, subprocess.check_output([str(python), "-c", query], text=True, timeout=15).split())
     weights = sum(p.stat().st_size for p in path.glob("*.safetensors"))
     return plan(available=available, metal=metal, weights=weights, recycle=int(float(recycle_gib) * _GIB),
-                context=context, slots=slots)
+                context=context, slots=slots,
+                recurrent_slots=recurrent_slots)
 
 
 class Admission:

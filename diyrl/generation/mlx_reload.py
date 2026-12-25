@@ -11,6 +11,8 @@ import logging
 import os
 from pathlib import Path
 
+from . import mlx_snapshots
+
 
 PLUGIN_NAME = "diyrl_mlx"
 MODEL_ASSETS = (
@@ -46,6 +48,9 @@ def _report_plugin(_result, controller, state) -> None:
 
         hooks = _RECLAIM_HOOKS if scheduler.enable_overlap_mlx else (_SYNC_RECLAIM,)
         state[PLUGIN_NAME] = {
+            "snapshots": mlx_snapshots.stats(
+                getattr(scheduler.req_to_token_pool, "auxiliary_state_pool", None), HookRegistry._patched
+            ),
             "live_requests": len(runner._req_caches),
             "max_total_tokens": runner.pool_size, "slots": scheduler.max_running_requests,
             "active_bytes": mx.get_active_memory(), "peak_bytes": mx.get_peak_memory(),
@@ -209,6 +214,7 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    mlx_snapshots.register(HookRegistry, HookType)
     HookRegistry.register(_DISK_UPDATE, _reload_from_disk, HookType.AROUND)
     HookRegistry.register(
         f"{_MANAGERS}.scheduler_components.internal_state.SchedulerInternalStateController._add_memory_usage",

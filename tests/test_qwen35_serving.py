@@ -147,6 +147,13 @@ class RunnerReadbackTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, "cache profile"):
                     await worker._plugin_pid()
                 plugin["decode_width"] = 16
+                for bad in ({}, {"capacity": 64, "installed": False, "enabled": True},
+                            {"capacity": 64, "installed": True, "enabled": False},
+                            {"capacity": 128, "installed": True, "enabled": True}):
+                    plugin["snapshots"] = bad
+                    with self.assertRaisesRegex(RuntimeError, "snapshot pool"):
+                        await worker._plugin_pid()
+                plugin["snapshots"] = {"capacity": 64, "installed": True, "enabled": True}
                 with self.assertRaisesRegex(RuntimeError, "admission limits"):
                     await worker._plugin_pid()
                 plugin.update(max_input_tokens=2041, max_context_tokens=2046)
