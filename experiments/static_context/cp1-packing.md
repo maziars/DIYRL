@@ -27,7 +27,15 @@ Keep first fit as the control. Slime's separate `--balance-by-flops` option exce
 
 ## TODO when the Sparks are idle
 
-- [ ] Freeze complete converted updates with nonzero gradients, including uneven lengths, multiple segments per rollout, masked targets and long observations. Preserve IDs, rewards, advantages, behavior scores, masks, denominators and the policy checkpoint. [Dressage caps segments](https://github.com/Accio-Lab/Dressage/blob/3e3142fe8ea07e4504c3b20a936a4c201a3de44c/dressage/rollout/artifacts/samples.py#L281-L326) using the same budget. Separate that cap from packing before comparing live runs. Reject oversized rows explicitly before dispatch. Slime can place one over-budget row in its own pack.
+### First separate segment length from the packing budget
+
+The online CP=1 launcher takes 24,576 from the 4B model profile on both DP=1 and DP=2. [Dressage](https://github.com/Accio-Lab/Dressage/blob/3e3142fe8ea07e4504c3b20a936a4c201a3de44c/dressage/rollout/artifacts/samples.py#L281-L326) clips each training segment to that length, including prompt, actions and observations. One logical rollout can produce several segments. The [ALFWorld compact filter](../../diyrl/environments/compact.py) then zeros the truncated segment's reward and loss mask. Separately, Slime uses the same value for the sum of segment lengths in one microbatch on one GPU. Generation has its own context and per-turn output limits.
+
+- [ ] Expose the per-GPU pack budget independently of the training segment policy. Test 24,575, 24,576 and 24,577 tokens, plus a rollout with two 16,384-token segments. At a 24,576 pack budget, the two segments must occupy different packs in the same optimizer update. For an oversized singleton, use a qualified larger memory budget or fail explicitly before dispatch. Slime alone permits an over-budget singleton.
+- [ ] Freeze complete updates before any budget-dependent clipping. Vary only the pack budget and verify identical tokens, IDs, rewards, advantages, behavior scores, masks and denominators. Include uneven lengths, masked targets, long observations and nonzero gradients.
+
+### Then benchmark the learner
+
 - [ ] Start with Qwen3.5-4B on one Spark and on two Sparks independently. Use a fixed-update driver that accepts both layouts. The current two-Spark online CLI requires live generation. Compare one segment per microbatch, the shipped 24,576 budget and 32,768 on identical short inputs. Try 49,152 and 65,536 only with measured memory headroom. Warm Adam first. Keep the reference, KL, entropy, precision, recomputation and optimizer policy fixed within each comparison.
 - [ ] For long browser histories, compare DP=2 with CP=2 on the same reference-free objective and active rows. Include 65,535, 65,536 and 66,000 positions. Use a budget that fits the longest padded row or report the layout as infeasible. Keep the full logical batch denominator even when some rows contribute zero. Test a rank with no active targets.
 - [ ] For prepared DP=2, reuse the Slime schedule. Check global membership and equal microbatch counts while allowing different rank-local packs. Reduce supervised token counts globally for SFT and preserve the global rollout denominator for RL. Coordinate any optimizer transfers across ranks. The existing CP step expects identical rank-local inputs.
