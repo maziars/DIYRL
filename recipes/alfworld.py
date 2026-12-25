@@ -84,6 +84,14 @@ def command(args, inventory):
                     "--gdn", args.gdn])
         if args.pg_reducer:
             cmd.extend(["--pg-reducer", args.pg_reducer])
+        if args.skip_zero_gradient:
+            cmd.append("--skip-zero-gradient")
+        if args.pg_aggregation != "native":
+            cmd.extend(["--pg-aggregation", args.pg_aggregation])
+        if args.pg_divisor is not None:
+            cmd.extend(["--pg-divisor", str(args.pg_divisor)])
+        if args.pg_contract:
+            cmd.extend(["--pg-contract", args.pg_contract])
     elif args.dp_limits:
         limits = args.dp_limits
         cmd.extend(["--max-training-sequence-length", str(args.max_training_sequence_length),

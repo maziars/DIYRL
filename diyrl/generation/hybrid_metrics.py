@@ -69,6 +69,13 @@ def record_gaps():
 def policy_loss(args, batch, logits, sum_of_sample_mean):
     from slime.backends.megatron_utils.loss import policy_loss_function
 
+    if batch.get("diyrl_coefficients") is not None:
+        from copy import copy
+
+        if getattr(args, "custom_pg_loss_reducer_function_path", None):
+            raise ValueError("Cannot combine a frozen reduction with a second policy reducer")
+        args = copy(args)
+        args.custom_pg_loss_reducer_function_path = "diyrl.long_context.reductions.policy_reducer"
     token = _batch.set(batch)
     try:
         result = policy_loss_function(args, batch, logits, sum_of_sample_mean)

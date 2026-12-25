@@ -30,9 +30,14 @@ def online_options(parser):
     parser.add_argument("--max-training-sequence-length", type=int, help="Maximum positions in one training segment")
     parser.add_argument("--overlength-policy", choices=("mask", "reject"),
                         help="Mask a clipped ALFWorld segment or reject it intact")
+    parser.add_argument("--skip-zero-gradient", action="store_true", help="Opt in to zero-contribution CP=2 packs")
+    parser.add_argument("--pg-aggregation", choices=("native", "rollout", "fixed", "token"), default="native")
+    parser.add_argument("--pg-divisor", type=float)
+    parser.add_argument("--pg-contract", help="Import path of a trusted reduction declaration for an external objective")
 
 
 def resolve_online(args, profile):
+    import math
     from diyrl.gb10.dp_packing import Limits
 
     args.dp_limits = None
@@ -45,8 +50,16 @@ def resolve_online(args, profile):
             args.evicted_tokens_per_gpu = Budgets.evicted
         args.optimizer_eviction = args.optimizer_eviction or "auto"
         budgets(args)
+        if (args.pg_aggregation == "fixed") != (args.pg_divisor is not None):
+            raise ValueError("Only fixed aggregation requires --pg-divisor")
+        if args.pg_divisor is not None and (not math.isfinite(args.pg_divisor) or args.pg_divisor <= 0):
+            raise ValueError("Expected a finite positive --pg-divisor")
+        if args.pg_aggregation != "native" and (args.pg_reducer or args.pg_contract):
+            raise ValueError("Select one built-in or custom policy aggregation")
         return
-    if args.pg_reducer or args.gdn != "heads":
+    if args.pg_reducer or args.gdn != "heads" or args.skip_zero_gradient or args.pg_contract or (
+        args.pg_aggregation != "native" or args.pg_divisor is not None
+    ):
         raise ValueError("Custom policy loss and context parallel options require --context-parallel-size 2")
     if all(value is None for value in (args.resident_tokens_per_gpu, args.evicted_tokens_per_gpu,
                                        args.optimizer_eviction, args.max_training_sequence_length,

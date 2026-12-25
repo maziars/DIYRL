@@ -317,6 +317,23 @@ class ReleaseRecipesTests(unittest.TestCase):
             self.assertEqual(args.dp_limits.maximum, 66560)
             self.assertEqual(args.overlength_policy, "reject")
 
+    def test_frozen_reduction_cli_and_invalid_combinations(self):
+        from diyrl.train import configure_worker_capacity, worker_environment
+
+        inventory = self.inventory("two-sparks.toml")
+        base = ["--model", QWEN35_4B, "--context-parallel-size", "2"]
+        args = self.parsed(inventory, *base, "--skip-zero-gradient", "--pg-aggregation", "fixed", "--pg-divisor", "8192")
+        configure_worker_capacity(args)
+        env = worker_environment(args)
+        self.assertEqual(env["DIYRL_SKIP_ZERO"], "1")
+        self.assertEqual(env["DIYRL_PG_AGGREGATION"], "fixed")
+        self.assertEqual(float(env["DIYRL_PG_DIVISOR"]), 8192.)
+        for extra in (["--skip-zero-gradient"], [*base, "--pg-aggregation", "fixed"],
+                      [*base, "--pg-divisor", "32"], [*base, "--pg-aggregation", "token", "--pg-reducer", "x.y"],
+                      ["--resident-tokens-per-gpu", "126"]):
+            with self.subTest(extra=extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.render(inventory, *extra)
+
 
 if __name__ == "__main__":
     unittest.main()

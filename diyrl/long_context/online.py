@@ -25,11 +25,15 @@ def configure(args):
             if args.diyrl_dp_limits.pack_limit != args.max_tokens_per_gpu:
                 raise ValueError("Inconsistent CP=1 scheduling limits")
         return
+    args.diyrl_pg_contract = os.environ.get("DIYRL_PG_CONTRACT")
+    args.diyrl_skip_zero = os.environ.get("DIYRL_SKIP_ZERO") == "1"
+    args.diyrl_aggregation = os.environ.get("DIYRL_PG_AGGREGATION", "native")
+    args.diyrl_divisor = float(os.environ["DIYRL_PG_DIVISOR"]) if os.environ.get("DIYRL_PG_DIVISOR") else None
     if not (
         args.use_rollout_logprobs
         and args.use_dynamic_batch_size
         and args.loss_type == "custom_loss"
-        and args.custom_loss_function_path == "diyrl.generation.hybrid_metrics.policy_loss"
+        and (args.custom_loss_function_path == "diyrl.generation.hybrid_metrics.policy_loss" or args.diyrl_pg_contract)
         and not (
             args.kl_coef
             or args.use_kl_loss
@@ -105,6 +109,11 @@ def skip_disabled_kl(args, rollout_id, rollout_data):
     if args.kl_coef or args.use_kl_loss:
         raise RuntimeError("Expected reference-free static training")
     rollout_data.pop("kl", None)
+    if (getattr(args, "diyrl_skip_zero", False) or getattr(args, "diyrl_aggregation", "native") != "native"
+            or getattr(args, "diyrl_pg_contract", None)):
+        from .sparse import online_update
+
+        online_update(args, rollout_data, rollout_id)
 
 
 def init(args):

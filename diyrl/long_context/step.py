@@ -75,7 +75,7 @@ class Batches:
         evict, positions = next(self.plans)
         self.window.notify("prepare", evict=evict)
         self.window.before(evict)
-        batch = self.iterator.get_next([*keys, "targets"])
+        batch = self.iterator.get_next([*keys, "targets", "diyrl_coefficients"])
         batch["token_scale"] = self.scale
         batch["diyrl_notify"] = self.window.notify
         self.window.notify("forward", positions=positions, resident=self.window.swap.resident)
@@ -125,6 +125,14 @@ def train_step(
     (iterator,) = data_iterator
     (chunk,) = model
     rows = iterator.rollout_data
+    logical_rows = rows
+    if rows.get("packing/padding_only") == [1]:
+        from .sparse import padding_iterator
+
+        if num_microbatches != 1 or iterator.micro_batch_indices != [[]]:
+            raise ValueError("Unexpected empty optimizer schedule")
+        iterator = padding_iterator(rows["tokens"][0].device)
+        rows = iterator.rollout_data
     packs = iterator.micro_batch_indices[iterator.offset : iterator.offset + num_microbatches]
     plans = []
     for pack in packs:
@@ -209,4 +217,8 @@ def train_step(
     if not window.finished or not math.isfinite(float(result[1])):
         raise RuntimeError("CP step failed, discard process state and resume from a durable checkpoint")
     notify("complete")
+    if "packing/diagnostic_mass" in logical_rows:
+        from .sparse import scored_metrics
+
+        return scored_metrics(result[0], logical_rows, step_global_batch_size), result[1]
     return result

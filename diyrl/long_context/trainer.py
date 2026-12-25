@@ -129,7 +129,8 @@ class Trainer:
         self.swap = OptimizerSwap(Path(output) / "phase-swap" / f"rank-{args.rank}")
         self.healthy = True
 
-    def update(self, rows, objective, budgets=Budgets(), *, notify=lambda *_a, **_k: None):
+    def update(self, rows, objective, budgets=Budgets(), *, notify=lambda *_a, **_k: None,
+               skip_zero=False, reduction="native", divisor=None, weights=None):
         from slime.backends.megatron_utils.data import get_data_iterator
 
         if self.args.context_parallel_size != dist.get_world_size():
@@ -139,13 +140,24 @@ class Trainer:
         from slime.utils.distributed_utils import get_gloo_group
 
         def prepare_update():
+            if reduction == "native" and (divisor is not None or weights is not None):
+                raise ValueError("Native loss does not accept a divisor or weights")
             result = prepare(rows, objective, budgets, cp_size=self.args.context_parallel_size)
             # Include full, unsharded behavior scores and target masks. A
             # schedule alone cannot detect two files with equal row lengths.
             payload = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=lambda v: v.tolist())
-            return result, (self.iteration, objective, budgets, hashlib.sha256(payload.encode()).hexdigest())
+            return result, (self.iteration, objective, budgets, hashlib.sha256(payload.encode()).hexdigest(),
+                            skip_zero, reduction, divisor, weights)
 
         fields, size = validated(prepare_update, get_gloo_group())
+        packing = None
+        if skip_zero or reduction != "native":
+            from .reductions import Reduction
+            from .sparse import schedule
+
+            if objective != "rl" or self.args.context_parallel_size != 2 or self.args.custom_pg_loss_reducer_function_path:
+                raise ValueError("Frozen reductions require CP=2 RL without an additional custom reducer")
+            packing = schedule(fields, budgets, size, skip=skip_zero, reduction=Reduction(reduction, divisor, weights))
         self.args.custom_loss_function_path = (
             "diyrl.long_context.loss.sft"
             if objective == "sft"
@@ -174,6 +186,7 @@ class Trainer:
             grad_norm=float(grad_norm),
             metrics=metrics,
             packs=fields["micro_batch_indices"],
+            packing=packing,
             padded_lengths=fields["total_lengths"],
         )
 

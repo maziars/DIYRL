@@ -421,6 +421,11 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
         environment.update(DIYRL_DP_LIMITS=json.dumps(vars(args.dp_limits)),
                            DIYRL_SEGMENT_LIMIT=str(args.max_training_sequence_length),
                            DIYRL_OVERLENGTH=args.overlength_policy)
+    if getattr(args, "context_parallel_size", 1) == 2:
+        environment.update(DIYRL_SKIP_ZERO=str(int(getattr(args, "skip_zero_gradient", False))),
+                           DIYRL_PG_AGGREGATION=getattr(args, "pg_aggregation", "native"),
+                           DIYRL_PG_DIVISOR=str(getattr(args, "pg_divisor", None) or ""),
+                           DIYRL_PG_CONTRACT=getattr(args, "pg_contract", None) or "")
     if args.environment_root:
         environment.update(
             DIYRL_ENVIRONMENT_ROOT=str(args.environment_root),
