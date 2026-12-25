@@ -18,7 +18,7 @@ The worker checks the live pool size and slot count on startup and after each po
 
 The worker frees completed private caches after publishing their reusable prefix. Overlap and synchronous scheduling have separate completion hooks. A failure to connect or acquire a connection returns the reservation immediately. If delivery is uncertain, the worker keeps the reservation until a verified native drain and policy reload. Check `unconfirmed_requests` if requests start queuing after connection failures.
 
-The Qwen3.5 MLX worker uses a fixed decode width of 16 for 1–16 slots and 32 for 17–32 slots. See the [Studio checklist for testing higher concurrency](cache-experiments.md#todo-when-the-mac-studio-is-idle).
+The Qwen3.5 MLX worker uses a fixed decode width of 16 for 1–16 slots and 32 for 17–32 slots. The [Studio checklist](cache-experiments.md#todo-when-the-mac-studio-is-idle) requires verifying recurrent snapshot eviction and retry at 32 concurrent requests before testing higher concurrency.
 
 ## Why the prefill and reuse intervals match
 

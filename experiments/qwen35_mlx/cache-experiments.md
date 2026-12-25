@@ -198,7 +198,18 @@ python3 experiments/qwen35_mlx/mlx_completion_probe.py --url http://127.0.0.1:30
 
 The [MLX serving profile](../../diyrl/generation/qwen35_serving.py) caps concurrency at 32 because we have verified fixed decode widths of 16 and 32. We have yet to measure the Studio's throughput ceiling.
 
-- [ ] Reserve an idle Studio and use a disposable worker. Reproduce the 32-slot baseline, then compare **32 versus 64**. Test 48, 96 and 128 as memory permits. Enable wider batches only in an experimental MLX profile. Verify the live decode width and slot count at startup and after reload. Keep the released limits unchanged during testing.
+### First fix recurrent snapshot allocation at 32 concurrent requests
+
+Keep concurrency and decode width at 32 until the checks below pass. A request can restore an earlier prefix and still fail to save its next snapshot. The reported Mamba usage excludes evictable states, so it can look low even when no slot is free.
+
+- [ ] On an idle Studio, reproduce `MLX auxiliary-state track slot allocation failed` on a disposable worker with 128 recurrent slots. Replay multi-turn histories up to 66,000 tokens long enough to fill the pool. Record free, evictable and protected slots at allocation time, snapshot attempts, retries, skips and restores.
+- [ ] Add a version-checked DIYRL hook for the pinned MLX runner. Reclaim the snapshot shortfall through SGLang's radix cache and retry once. Preserve locked states. If nothing can be reclaimed, continue generation without publishing an unmatched KV prefix or a decode-produced snapshot.
+- [ ] Force both reclaimable and fully protected pools. Verify that reclaiming an unlocked state lets the next turn reuse the new 512-token-aligned prefix. Check that pinned branches survive and that cold and warm greedy IDs and selected-token logprobs agree on identical histories. Repeat after cancellation and policy refresh.
+- [ ] Compare 128 and 256 recurrent slots with the fix off and on using the same replay. Account for the pool size in the [MLX memory planner](../../diyrl/generation/mlx_capacity.py). Report skipped snapshots per attempt, reused and recomputed tokens, trajectories/hour and peak RAM. Record the verified 32-request baseline before testing wider batches.
+
+### Then test higher concurrency
+
+- [ ] With the verified snapshot fix enabled, compare **32 versus 64**. Test 48, 96 and 128 as memory permits. Enable wider batches only in an experimental MLX profile. Verify the live decode width and slot count at startup and after reload. Keep the released limits unchanged during testing.
 - [ ] Hold the BF16 Qwen3.5-4B checkpoint, tokenizer, patched SGLang version, 512-token prefill and reuse intervals, prefix caching and `--max-total-tokens auto` fixed. Repeat the eight-prompt × eight-trajectory replay above with empty and primed caches in both run orders. For saturation tests, queue several waves of independent prompt groups so even 128 slots can refill per trajectory.
 - [ ] Replay mixed-length histories up to 66,000 tokens with short generated actions and recorded observations. Test prompt plus maximum output at 65,535, 65,536, 65,537 and 66,000 positions. Verify that private KV reservations rise from 2 to 4 GiB above 65,536. Record actual active requests, padded rows, queue time and cache hits.
 - [ ] Compare greedy IDs and selected-token logprobs against width 32 at identical histories under light, partial and full load. Use [prefix_matrix.py](prefix_matrix.py) and [prefix_gate.py](prefix_gate.py) to verify real prefix hits and cold versus warm agreement. Report p99 and maximum absolute score gaps.
