@@ -1,10 +1,11 @@
+import os
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from diyrl.generation.mlx_capacity import plan
-from diyrl.generation.mlx_snapshots import bind, stats, track
+from diyrl.generation.mlx_snapshots import bind, enabled, stats, track
 
 
 class Radix:
@@ -41,6 +42,10 @@ class SnapshotTest(unittest.TestCase):
         with patch.dict(sys.modules, {"sglang.srt.mem_cache.base_prefix_cache": module}):
             track(store, runner, request, [], 512)
         return request.kv.mamba_ping_pong_track_buffer
+
+    def test_reject_unknown_reclamation_setting(self):
+        with patch.dict(os.environ, DIYRL_MLX_SNAPSHOT_RECLAIM="typo"), self.assertRaises(ValueError):
+            enabled()
 
     def test_reclaim_only_the_shortfall(self):
         tree = Radix(7)

@@ -7,6 +7,13 @@ _COMPONENT = "sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state.MlxAuxili
 _STORE = "sglang.srt.hardware_backend.mlx.model_runner.MlxModelRunner._store_tracked_auxiliary_state"
 
 
+def enabled():
+    flag = os.environ.get("DIYRL_MLX_SNAPSHOT_RECLAIM", "1")
+    if flag not in ("0", "1"):
+        raise ValueError("DIYRL_MLX_SNAPSHOT_RECLAIM must be 0 or 1")
+    return flag == "1"
+
+
 def bind(_result, component, cache, params):
     pool = cache.req_to_token_pool.auxiliary_state_pool
     pool._diyrl_radix = weakref.ref(cache)
@@ -18,7 +25,7 @@ def stats(pool, patched):
         return {}
     cache = pool._diyrl_radix()
     return dict(pool._diyrl_snapshots, installed=_STORE in patched and _COMPONENT in patched,
-                enabled=os.environ.get("DIYRL_MLX_SNAPSHOT_RECLAIM", "1") == "1",
+                enabled=enabled(),
                 capacity=pool.size, free=pool.available_size(),
                 evictable=cache.mamba_evictable_size(), protected=cache.mamba_protected_size())
 
@@ -39,7 +46,7 @@ def track(original, runner, req, cache, track_len):
         counters["full"] += 1
         counters["last_evictable"] = tree.mamba_evictable_size()
         counters["last_protected"] = tree.mamba_protected_size()
-        if counters["last_evictable"] > 0 and os.environ.get("DIYRL_MLX_SNAPSHOT_RECLAIM", "1") == "1":
+        if counters["last_evictable"] > 0 and enabled():
             from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 
             tree.evict_for_alloc(EvictParams(num_tokens=0, mamba_num=1))

@@ -164,6 +164,7 @@ class RunnerReadbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await worker._plugin_pid(), 7)
                 self.assertEqual(worker.native_profile, {"qwen35_prefill_block": 64, "decode_width": 16,
                                                         "max_input_tokens": 2041, "max_context_tokens": 2046,
-                                                        "max_total_tokens": 8192})
+                                                        "max_total_tokens": 8192, "recurrent_slots": 64,
+                                                        "reclaim_snapshots": True})
             finally:
                 await worker.close()

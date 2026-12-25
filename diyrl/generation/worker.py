@@ -20,7 +20,7 @@ import uvicorn
 
 from diyrl.mac_metrics import WORKER_FIELDS, sample_host
 
-from . import PROFILE_CONTEXT_LENGTH, mlx_capacity
+from . import PROFILE_CONTEXT_LENGTH, mlx_capacity, mlx_snapshots
 from .cache_retention import ActivatedPolicyRetention
 from .mlx_reload import BUSY, MODEL_ASSETS, PLUGIN_NAME, REJECTED
 from .protocol import CheckpointFile, Filename, Manifest, Version, file_identity, manifest_digest, validate_generation
@@ -217,7 +217,7 @@ class MacSGLang:
             raise RuntimeError("The live MLX runner did not activate the requested Qwen3.5 cache profile")
         if self.qwen35_prefill_block is not None:
             snapshots = plugin.get("snapshots", {})
-            expected = os.environ.get("DIYRL_MLX_SNAPSHOT_RECLAIM", "1") == "1"
+            expected = mlx_snapshots.enabled()
             if (not snapshots.get("installed") or snapshots.get("enabled") is not expected
                     or snapshots.get("capacity") != (self.recurrent_slots or 4 * self.slots)):
                 raise RuntimeError(f"Unverified MLX snapshot pool: {plugin.get('snapshots')}")
@@ -227,6 +227,7 @@ class MacSGLang:
                     and 0 < max_input < max_context <= self.context_length):
                 raise RuntimeError("The native Qwen3.5 scheduler did not report valid admission limits")
             self.native_profile = {
+                "recurrent_slots": snapshots["capacity"], "reclaim_snapshots": expected,
                 "qwen35_prefill_block": plugin["prefill_block"], "decode_width": plugin["decode_width"],
                 "max_input_tokens": max_input, "max_context_tokens": max_context,
             }
@@ -485,7 +486,7 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
             "worker_id": socket.gethostname(),
             **{key: worker.native_profile.get(key) if ready else None
                for key in ("qwen35_prefill_block", "decode_width", "max_input_tokens", "max_context_tokens",
-                           "max_total_tokens", "active_token_budget")},
+                           "max_total_tokens", "active_token_budget", "recurrent_slots", "reclaim_snapshots")},
             "version": worker.active.version if ready else None,
             "manifest_sha256": manifest_digest(worker.active) if ready else None,
             "child_pid": worker.process.pid if ready else None,
