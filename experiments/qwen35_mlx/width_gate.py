@@ -1,16 +1,14 @@
-"""Research-only decode widths. The production launcher keeps its validated slot cap."""
+"""Compare long-context decode widths through the normal Studio admission path."""
 
 import argparse
 import asyncio
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import sys
-from unittest.mock import patch
 from uuid import uuid4
 
-from diyrl.generation import qwen35_serving, worker
+from diyrl.generation import worker
 from diyrl.generation.mlx_capacity import private_tokens
 from lease_refresh import emit, stage
 
@@ -59,19 +57,17 @@ async def trial(args, width):
 
 
 async def run(args):
-    with ExitStack() as stack:
-        for module in (worker, qwen35_serving):
-            stack.enter_context(patch.object(module, "mlx_decode_width", lambda slots: slots))
-        rows = [await trial(args, width) for width in (32, 64)]
+    rows = [await trial(args, width) for width in args.widths]
     (Path(os.environ["EVAL_ROOT"]) / "width-scores.json").write_text(json.dumps(rows))
-    if rows[0] != rows[1]:
+    if any(candidate != rows[0] for candidate in rows[1:]):
         raise ValueError("Cross-width greedy IDs or scores changed")
-    emit("passed", widths=[32, 64], lengths=args.lengths)
+    emit("passed", widths=args.widths, lengths=args.lengths)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--widths", nargs="+", type=int, choices=(32, 48, 64), default=[32, 48, 64])
     parser.add_argument("--lengths", nargs="+", type=int, default=[513, 12225, 65531, 65532, 65533, 65535, 65536, 65537, 66000])
     asyncio.run(run(parser.parse_args()))

@@ -24,7 +24,7 @@ from . import PROFILE_CONTEXT_LENGTH, mlx_capacity, mlx_snapshots
 from .cache_retention import ActivatedPolicyRetention
 from .mlx_reload import BUSY, MODEL_ASSETS, PLUGIN_NAME, REJECTED
 from .protocol import CheckpointFile, Filename, Manifest, Version, file_identity, manifest_digest, validate_generation
-from .qwen35_serving import cache_options, check_model, mlx_decode_width, token_budget
+from .qwen35_serving import PRODUCTION_PREFILL_BLOCK, cache_options, check_model, mlx_decode_width, token_budget
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, TrajectoryScheduler
 
 
@@ -111,6 +111,9 @@ class MacSGLang:
         self.prefix_cache = prefix_cache or qwen35_prefill_block is not None
         if qwen35_prefill_block is not None:
             cache_options("mlx", qwen35_prefill_block, slots)
+            if slots > 32 and (max_total_tokens is not None or not mlx_snapshots.enabled()
+                               or qwen35_prefill_block != PRODUCTION_PREFILL_BLOCK):
+                raise ValueError("Wide Qwen3.5 decode requires auto admission, snapshot reclamation and 512-token prefill")
             if context_length <= qwen35_prefill_block:
                 raise ValueError("The worker context must exceed one prefill block")
         self.max_total_tokens = max_total_tokens

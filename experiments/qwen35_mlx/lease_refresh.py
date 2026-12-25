@@ -18,6 +18,7 @@ import uvicorn
 from diyrl.generation.hybrid_pool import DrainRequest, HybridRouterClient, WorkerReady
 from diyrl.generation.protocol import checkpoint_manifest
 from diyrl.generation.scheduler import RolloutTarget
+from diyrl.generation.qwen35_serving import verify_serving_profile
 from diyrl.generation.worker import CheckpointCache, MacSGLang, create_app
 
 
@@ -39,7 +40,7 @@ async def run(args):
     cache = CheckpointCache(args.cache)
     run_id, token = uuid4().hex, secrets.token_hex(32)
     context = 67584
-    worker = MacSGLang(cache, Path(sys.executable), 32, context, 240, qwen35_prefill_block=512)
+    worker = MacSGLang(cache, Path(sys.executable), args.slots, context, 240, qwen35_prefill_block=512)
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     url = f"http://127.0.0.1:{sock.getsockname()[1]}"
@@ -70,11 +71,13 @@ async def run(args):
             manifest = await asyncio.to_thread(stage, cache, source, version, context,
                                                Path(os.environ["RUN_RANK_DIR"]) / "native.log")
             receipt = (await http.post(f"{url}/policies/{version}/activate", timeout=300)).raise_for_status().json()
+            status = (await http.get(url + "/status")).raise_for_status().json()
+            verify_serving_profile("mlx", "studio", status)
             identities.append((receipt["child_pid"], receipt["scheduler_pid"]))
             assert len(set(identities)) == 1 and receipt["version"] == version
             emit("activated", version=version, identity=identities[-1], profile=worker.native_profile,
                  mode=receipt["load_mode"], load_seconds=receipt["load_seconds"])
-            pool.open_worker("studio", WorkerReady(backend="mac", url=url, slots=32,
+            pool.open_worker("studio", WorkerReady(backend="mac", url=url, slots=args.slots,
                                                    version=version, native_version=version))
             session = f"test-{iteration}"
             pool.register(session, RolloutTarget(run=run_id, rollout_id=iteration, max_lag=0))
@@ -145,5 +148,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("first", type=Path)
     parser.add_argument("second", type=Path)
+    parser.add_argument("--slots", type=int, default=32)
     parser.add_argument("--cache", type=Path, required=True)
     asyncio.run(run(parser.parse_args()))

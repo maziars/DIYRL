@@ -10,6 +10,7 @@ import sys
 
 PRODUCTION_PREFILL_BLOCK = 512
 CUDA_WIDTHS = (16, 32)
+MLX_WIDTHS = (16, 32, 48, 64)
 TRITON_KV_SPLITS = 8
 
 # Profile both pools after the trainer has evicted its optimizer on GB10.
@@ -24,15 +25,18 @@ def token_budget(value: str) -> int | None:
 
 def mlx_decode_width(slots: int) -> int:
     """The physical decode shape stays fixed even when some slots are idle."""
-    if type(slots) is not int or not 1 <= slots <= 32:
-        raise ValueError("The MLX profile supports 1 through 32 active requests")
-    return 16 if slots <= 16 else 32
+    if type(slots) is not int or not 1 <= slots <= MLX_WIDTHS[-1]:
+        raise ValueError("The MLX profile supports 1 through 64 active requests")
+    return next(width for width in MLX_WIDTHS if width >= slots)
 
 
 def verify_serving_profile(backend: str, worker_id: str, receipt: dict) -> None:
     """Require the cache and kernel settings verified for Qwen3.5-4B training rollouts."""
     if backend == "mlx":
         width = mlx_decode_width(receipt.get("slots"))
+        if width > 32 and (type(receipt.get("active_token_budget")) is not int
+                           or receipt["active_token_budget"] <= 0 or receipt.get("reclaim_snapshots") is not True):
+            raise RuntimeError(f"Studio {worker_id} needs automatic admission and snapshot reclamation above 32 slots")
         if receipt.get("qwen35_prefill_block") != PRODUCTION_PREFILL_BLOCK or receipt.get("decode_width") != width:
             raise RuntimeError(f"Studio {worker_id} requires a verified {PRODUCTION_PREFILL_BLOCK}-token "
                                f"prefill block and decode width {width}")
@@ -117,6 +121,8 @@ def main():
     model = args.model_path.resolve()
     check_model(model)
     flags, env = cache_options(args.backend, args.prefill_block, args.slots, cuda_kernels=args.cuda_kernels)
+    if args.backend == "mlx" and args.slots > 32:
+        parser.error("Use diyrl.generation.worker with automatic admission for MLX widths above 32")
     if args.max_total_tokens is None and args.backend != "cuda":
         parser.error("Standalone automatic sizing requires CUDA. Use diyrl.generation.worker for MLX auto admission")
     if args.context_length <= args.prefill_block or (

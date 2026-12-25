@@ -26,7 +26,23 @@ class ServingProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cache_options("mlx", 65, 16)
         with self.assertRaises(ValueError):
-            cache_options("mlx", 64, 33)
+            cache_options("mlx", 64, 65)
+
+    def test_wide_mlx_requires_verified_automatic_admission(self):
+        from diyrl.generation.qwen35_serving import verify_serving_profile
+
+        for width in (48, 64):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "auto admission"):
+                    MacSGLang(CheckpointCache(Path(tmp)), Path("python"), width, 4096, 10,
+                              qwen35_prefill_block=512, max_total_tokens=8192)
+            receipt = dict(slots=width, decode_width=width, qwen35_prefill_block=512)
+            with self.assertRaisesRegex(RuntimeError, "automatic admission"):
+                verify_serving_profile("mlx", "studio", receipt)
+            receipt.update(active_token_budget=100000, reclaim_snapshots=True)
+            verify_serving_profile("mlx", "studio", receipt)
+            with self.assertRaisesRegex(RuntimeError, "cache|width"):
+                verify_serving_profile("mlx", "studio", dict(receipt, decode_width=32))
 
     def test_cuda_uses_one_capture_for_heterogeneous_request_widths(self):
         flags, _ = cache_options("cuda", 256, 16)
@@ -36,7 +52,7 @@ class ServingProfileTests(unittest.TestCase):
             cache_options("cuda", 256, 4)
 
     def test_each_backend_selects_its_own_padded_width(self):
-        for slots, width in [(1, 16), (16, 16), (17, 32), (32, 32)]:
+        for slots, width in [(1, 16), (16, 16), (17, 32), (32, 32), (33, 48), (48, 48), (49, 64), (64, 64)]:
             _, env = cache_options("mlx", 512, slots)
             self.assertEqual(env["SGLANG_MLX_QWEN35_DECODE_WIDTH"], str(width))
         for width in (16, 32):
