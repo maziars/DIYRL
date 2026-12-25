@@ -198,6 +198,10 @@ python3 experiments/qwen35_mlx/mlx_completion_probe.py --url http://127.0.0.1:30
 
 The [MLX serving profile](../../diyrl/generation/qwen35_serving.py) caps concurrency at 32 because we have verified fixed decode widths of 16 and 32. We have yet to measure the Studio's throughput ceiling.
 
+### Verify lease recovery on the live worker
+
+- [ ] On an isolated 32-slot worker, repeat the [CPU lease checks](../../docs/training-reference.md#studio-lease-recovery) across two in-place policy refreshes. Exercise both session close and per-turn release while reading long histories. Drop one DELETE before delivery and lose one acknowledgement after delivery. Verify one native generation per request, no held slots at drain, unchanged process IDs and the new policy on the next turn. Record retry counts, maximum loop delay and drain time. Keep both cache settings and concurrency fixed for this check.
+
 ### First fix recurrent snapshot allocation at 32 concurrent requests
 
 Keep concurrency and decode width at 32 until the checks below pass. A request can restore an earlier prefix and still fail to save its next snapshot. The reported Mamba usage excludes evictable states, so it can look low even when no slot is free.

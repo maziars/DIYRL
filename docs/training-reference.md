@@ -131,6 +131,18 @@ In these runs native checkpoints include optimizer state and the fixed-group pro
 
 With a KL loss, each Spark rank also needs scratch disk space for one copy of its frozen reference weights (7.83 GiB per rank in the Qwen3.5-4B two-Spark run). The trainer captures the weights on first load, verifies their SHA-256 values after each restore, and releases the scratch file when the actor exits. The per-tensor digests remain in `phase-swap/rank-<rank>/frozen-reference.json` under the run output directory.
 
+### Studio lease recovery
+
+One logical TITO session can use several physical Studio slots over its lifetime. The hybrid router gives each acquisition a fresh `acq-<uuid>-<session suffix>` key and pins it to the exact policy selected for that turn. The worker sees the same key for registration, generation, abort and release. The proxy keeps the original session ID and policy history. A delayed release cannot affect a later acquisition, including one on the same policy.
+
+The router waits for HTTP 204 before reusing the slot. A disconnect or lost acknowledgement triggers up to two more DELETE attempts on fresh connections, with a 12-second overall budget. HTTP 202 means the worker is still finishing a turn. Authentication errors, conflicting policies and exhausted retries block publication. Cleanup never resends a generation. An uncertain generation blocks publication even if cleanup succeeds.
+
+Upgrade the router and Mac worker together between runs. The URL format still works with an older worker, but only the updated worker rejects reordered registrations after release and distinguishes a pending release from a free slot. It remembers retired acquisition IDs until the next policy activation. Existing session-based clients keep their original routes.
+
+Use the authenticated `GET /hybrid/status` to inspect `lease_cleanup`, each worker's `pending_releases` and its `first_failure`. Counts are cumulative for the proxy process except for the current number pending. `loop_lag_max_seconds` measures the longest observed event-loop delay while cleanup was pending. After a successful drain, the phase log and W&B include the numeric fields under `generation/phase/mac_pool_drain/lease_cleanup/*` or `generation/phase/cohort_drain/lease_cleanup/*`. A failed drain reports the first cause in the trainer traceback. Check the worker and proxy logs before restarting from a verified checkpoint.
+
+The [CPU regression tests](../tests/test_lease_recovery.py) exercise the real proxy, worker routes, checkpoint transfer and policy activation with a simulated model. Run `python -m unittest discover -s tests -p test_lease_recovery.py` in the trainer environment. In a separate loopback test, three staggered replies overlapped a 5.23-second pause on the proxy loop. The original router lost one release and returned HTTP 503 on drain, even with a 30-second DELETE timeout. With recovery enabled the worker confirmed the release on attempt two, about 54 ms after the pause ended. All three slots drained.
+
 ### W&B metrics
 
 Pass `--wandb-project YOUR_PROJECT` to the ALFWorld recipe to log to your own W&B project. The reward chart uses `rollout/raw_reward_trajectory_mean` for the batch consumed at each completed `train/step`. [Public training history](training-history.json) · [Mac GPU and unified memory metrics](#log-mac-gpu-and-unified-memory)
