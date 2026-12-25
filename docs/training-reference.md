@@ -95,7 +95,7 @@ caffeinate -i "$MLX_PYTHON" -m diyrl.generation.worker --sglang-python "$MLX_PYT
   --slots 16 --context-length 262144 --max-total-tokens 393216
 ```
 
-For Qwen3.5-4B on a 256 GiB Studio, replace the final line with `--slots 32 --context-length 262144 --qwen35-prefill-block 512 --max-total-tokens auto`. Use 16 slots for lighter workloads and smaller Macs. Automatic mode budgets both shared prefixes and private requests. Long turns can queue even while some slots are free. [Sizing and limits](../experiments/qwen35_mlx/serving.md#automatic-studio-cache-sizing) [Model-specific worker settings](../recipes/README.md#configure-the-workers-your-layout-uses)
+For Qwen3.5-4B on a 256 GiB Studio, replace the final line with `--slots 32 --context-length 262144 --qwen35-prefill-block 512 --max-total-tokens auto`. Use 16 slots for lighter workloads and smaller Macs. On the 256 GiB Studio, `--slots 48` and `--slots 64` opt into wider, automatically admitted batches. [When more slots help](v0.3.0-results.md#experimental-studio-width) Automatic mode budgets both shared prefixes and private requests. Long turns can queue even while some slots are free. [Sizing and limits](../experiments/qwen35_mlx/serving.md#automatic-studio-cache-sizing) [Model-specific worker settings](../recipes/README.md#configure-the-workers-your-layout-uses)
 
 ### Log Mac GPU and unified memory
 

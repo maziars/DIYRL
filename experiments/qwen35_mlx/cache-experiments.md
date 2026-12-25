@@ -196,18 +196,18 @@ python3 experiments/qwen35_mlx/mlx_completion_probe.py --url http://127.0.0.1:30
 
 ## TODO when the Mac Studio is idle
 
-The [MLX serving profile](../../diyrl/generation/qwen35_serving.py) caps concurrency at 32 because we have verified fixed decode widths of 16 and 32. We have yet to measure the Studio's throughput ceiling.
+The [v0.3.0 results](../../docs/v0.3.0-results.md#experimental-studio-width) cover the 32-slot baseline and wider tests at 48 and 64. These widths define the tested range on one 256 GiB Studio.
 
 ### Verify lease recovery on the live worker
 
-- [ ] On an isolated 32-slot worker, repeat the [CPU lease checks](../../docs/training-reference.md#studio-lease-recovery) across two in-place policy refreshes. Exercise both session close and per-turn release while reading long histories. Drop one DELETE before delivery and lose one acknowledgement after delivery. Verify one native generation per request, no held slots at drain, unchanged process IDs and the new policy on the next turn. Record retry counts, maximum loop delay and drain time. Keep both cache settings and concurrency fixed for this check.
+- [x] On an isolated 32-slot worker, repeat the [CPU lease checks](../../docs/training-reference.md#studio-lease-recovery) across two in-place policy refreshes. Exercise both session close and per-turn release while reading long histories. Drop one DELETE before delivery and lose one acknowledgement after delivery. Verify one native generation per request, no held slots at drain, unchanged process IDs and the new policy on the next turn. Record retry counts, maximum loop delay and drain time. Keep both cache settings and concurrency fixed for this check.
 
 ### First fix recurrent snapshot allocation at 32 concurrent requests
 
 Keep concurrency and decode width at 32 until the checks below pass. A request can restore an earlier prefix and still fail to save its next snapshot. The reported Mamba usage excludes evictable states, so it can look low even when no slot is free.
 
-- [ ] On an idle Studio, reproduce `MLX auxiliary-state track slot allocation failed` on a disposable worker with 128 recurrent slots. Replay multi-turn histories up to 66,000 tokens long enough to fill the pool. Record free, evictable and protected slots at allocation time, snapshot attempts, retries, skips and restores.
-- [ ] Add a version-checked DIYRL hook for the pinned MLX runner. Reclaim the snapshot shortfall through SGLang's radix cache and retry once. Preserve locked states. If nothing can be reclaimed, continue generation without publishing an unmatched KV prefix or a decode-produced snapshot.
+- [x] On an idle Studio, reproduce `MLX auxiliary-state track slot allocation failed` on a disposable worker with 128 recurrent slots. Replay multi-turn histories up to 66,000 tokens long enough to fill the pool. Record free, evictable and protected slots at allocation time, snapshot attempts, retries, skips and restores.
+- [x] Add a version-checked DIYRL hook for the pinned MLX runner. Reclaim the snapshot shortfall through SGLang's radix cache and retry once. Preserve locked states. If nothing can be reclaimed, continue generation without publishing an unmatched KV prefix or a decode-produced snapshot.
 - [ ] Force both reclaimable and fully protected pools. Verify that reclaiming an unlocked state lets the next turn reuse the new 512-token-aligned prefix. Check that pinned branches survive and that cold and warm greedy IDs and selected-token logprobs agree on identical histories. Repeat after cancellation and policy refresh.
 - [ ] Compare 128 and 256 recurrent slots with the fix off and on using the same replay. Account for the pool size in the [MLX memory planner](../../diyrl/generation/mlx_capacity.py). Report skipped snapshots per attempt, reused and recomputed tokens, trajectories/hour and peak RAM. Record the verified 32-request baseline before testing wider batches.
 

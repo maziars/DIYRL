@@ -10,15 +10,17 @@ Each learner Spark providing Qwen3.5 generation uses the guarded 0.5.9 image. Th
 
 ## Automatic Studio cache sizing
 
-Use `--max-total-tokens auto` on `diyrl.generation.worker` with `--qwen35-prefill-block 512`. It is the default for this profile. A numeric override preserves manual mode without length-based admission. A standalone native server bypasses DIYRL admission and still needs a numeric limit. The Qwen3 dense profile retains its existing sizing behavior.
+Use `--max-total-tokens auto` on `diyrl.generation.worker` with `--qwen35-prefill-block 512`. It is the default for this profile. For at most 32 slots, a numeric override preserves manual mode without length-based admission. A standalone native server bypasses DIYRL admission and still needs a numeric limit. The Qwen3 dense profile retains its existing sizing behavior.
 
-The worker samples available RAM and the Metal working-set limit at startup. It uses 75% of the smaller value, reserves room for two sets of model weights during reload, the MLX recycling limit, and up to five recurrent and convolution states per slot. The remaining estimate is split four ways for shared KV, private KV, growth and temporary copies. Each KV position costs 32 KiB for this BF16 model. This is a conservative planning rule. It cannot reserve system RAM against other applications. Start the worker with the intended background workload already present.
+The worker samples available RAM and the Metal working-set limit at startup. It uses 75% of the smaller value, reserves room for two sets of model weights during reload, the MLX recycling limit, one private recurrent and convolution state per slot and all configured snapshots (four per request by default). The remaining estimate is split four ways for shared KV, private KV, growth and temporary copies. Each KV position costs 32 KiB for this BF16 model. This is a conservative planning rule. It cannot reserve system RAM against other applications. Start the worker with the intended background workload already present.
 
 The worker checks the live pool size and slot count on startup and after each policy refresh. Authenticated `/status` reports the shared `max_total_tokens` and private `active_token_budget`. Each active request reserves prompt plus maximum output, rounded up to at least 4,096 positions and then to the next power of two. A prefix hit still needs private state. At 262,144 positions each private cache alone costs 8 GiB. A 32-slot Studio cannot hold 32 such histories in 256 GiB alongside its model and shared cache. Short requests can fill all slots. Longer requests queue in arrival order, with one deadline for waiting and execution. If even one full context cannot fit, startup fails.
 
 The worker frees completed private caches after publishing their reusable prefix. Overlap and synchronous scheduling have separate completion hooks. A failure to connect or acquire a connection returns the reservation immediately. If delivery is uncertain, the worker keeps the reservation until a verified native drain and policy reload. Check `unconfirmed_requests` if requests start queuing after connection failures.
 
-The Qwen3.5 MLX worker uses a fixed decode width of 16 for 1–16 slots and 32 for 17–32 slots. The [Studio checklist](cache-experiments.md#todo-when-the-mac-studio-is-idle) requires verifying recurrent snapshot eviction and retry at 32 concurrent requests before testing higher concurrency.
+The Qwen3.5 MLX worker rounds its serving slots up to a fixed decode width of 16, 32, 48 or 64. Use `--slots 32` for the full starter on a 256 GiB Studio. To opt into the experimental wider profile, pass `--slots 48` or `--slots 64` with `--max-total-tokens auto` and `--qwen35-prefill-block 512`. Above 32 slots, the worker and trainer check automatic admission and snapshot reclamation. The direct server launcher and Spark sidecars remain capped at 32 for this profile.
+
+The width is an upper bound on active requests. The automatic budget can admit far fewer long histories. The model pads unused compute rows to the selected width, while each real request keeps its own recurrent state. Pick a width using completed trajectories per hour and available memory for your actual prompt lengths. See the [three-width comparison](../../docs/v0.3.0-results.md#experimental-studio-width).
 
 ## Why the prefill and reuse intervals match
 
@@ -55,6 +57,7 @@ python -u experiments/qwen35_mlx/snapshot_pressure.py "$FIRST" --cache "$LOCAL_C
 python -u experiments/qwen35_mlx/snapshot_pressure.py "$FIRST" --cache "$LOCAL_CACHE/abort" --capacities 128 --modes 1 --count 160 --length 8193 --cancel
 python -u experiments/qwen35_mlx/retract_pressure.py "$FIRST" --cache "$LOCAL_CACHE/retraction"
 python -u experiments/qwen35_mlx/width_gate.py "$FIRST" --cache "$LOCAL_CACHE/width"
+python -u experiments/qwen35_mlx/long_widths.py "$FIRST" --cache "$LOCAL_CACHE/long"
 ```
 
-The pressure test compares 128 and 256 recurrent slots with reclamation off and on. The width probe temporarily allows 64 requests in its own process and checks actual prefix reuse and greedy scores at long boundaries. Do not infer a production concurrency setting from this probe. [Results and remaining limits](../../docs/v0.3.0-results.md#experimental-studio-width)
+The pressure test compares 128 and 256 recurrent slots with reclamation off and on. The width probes check actual prefix reuse, greedy scores and peak admitted requests at long boundaries. Do not infer a production concurrency setting from this probe. [Results and remaining limits](../../docs/v0.3.0-results.md#experimental-studio-width)
