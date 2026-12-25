@@ -21,6 +21,10 @@ ray start --address="$SPARK_HEAD_IP:24331" --node-ip-address="$SECOND_SPARK_IP" 
   --dashboard-agent-listen-port=24333 --num-gpus=1
 ```
 
+## Dynamic packing on one or two Sparks
+
+The online 4B recipes already pack multiple trajectories into each local microbatch at CP=1. Slime packs up to 24,576 tokens per GPU and balances the packs across data-parallel ranks. A logged microbatch size of one describes the packed tensor. The global batch still counts logical rollouts. See the [CP=1 packing analysis and benchmark plan](../experiments/static_context/cp1-packing.md) for larger budgets and long trajectories.
+
 ## Restore a complete optimizer checkpoint
 
 On separate Spark disks, Megatron writes optimizer shards on both ranks. Assemble or mount the full checkpoint tree at the same `--resume-from` path on both Sparks. Keep `metadata.json`, `.metadata`, `common.pt`, and all `.distcp` shards for the chosen iteration. DIYRL checks the format marker, optimizer metadata, and shard coverage on each rank before training. For the 4B recipes, keep the checkpoint’s `diyrl-cursors/` directory and the original prompt file, batch size, order and seed. For a historical checkpoint without a cursor, `--resume-prompt-sha256` verifies the original prompt file when the saved run settings permit exact replay. The trainer restores the saved optimizer schedule and its progress when `--last-iteration` extends the run. Pass `--expected-initial-policy` with the matching archived HF export to verify every tensor before serving the first rollout. The resume uses a new output directory. Each retained 4B serving export uses about 8 GB. Allow separate space for native optimizer checkpoints and the Studio's configured policy cache.
