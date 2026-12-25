@@ -2,6 +2,12 @@
 
 Train agentic LLMs in ALFWorld on one or two NVIDIA DGX Sparks, optionally with an Apple Silicon Mac. Every starter recipe makes every learner Spark available for generation between training steps. Adding a Mac generator lets it work alongside the Sparks and collect the next batch while they train. The default model is BF16 Qwen3-4B-Instruct-2507. [See its training curve](#what-has-been-measured)
 
+## What's new
+
+**v0.3.0 is in development.** The hybrid router now retries a lost Mac slot release without regenerating the completed turn. A delayed release cannot free a newer slot in the same session. CPU tests passed across a policy change. Live Studio verification is pending. [Upgrade notes for integrations](CHANGELOG.md#upgrading-from-v020) · [Release plan](docs/v0.3.0-plan.md)
+
+**[v0.2.0](https://github.com/maziars/DIYRL/releases/tag/v0.2.0) is the current release.** It added [long-context Qwen3.5-4B training on two Sparks](docs/long-context.md) and moved the Spark adaptations into DIYRL so it can use pinned upstream Slime and Dressage. The setup below uses this release.
+
 ## Choose your hardware
 
 | Hardware | Generation | Training | Default schedule | Starter inventory |

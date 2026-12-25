@@ -1,0 +1,36 @@
+# DIYRL release notes
+
+## v0.3.0 (unreleased)
+
+### Mac generation during policy updates
+
+The hybrid router can recover when a Mac completes a turn but the request to free its slot or the acknowledgement gets lost. It retries only the release, using a fresh connection. Each acquisition has a unique ID tied to the selected policy. A delayed request for an old slot cannot free its replacement.
+
+The router keeps the slot reserved until the worker confirms release. An unresolved release, uncertain generation or policy mismatch still blocks publication. The trainer now reports the first failure at the policy barrier.
+
+In a CPU loopback test with three replies and a 5.23-second proxy stall, v0.2.0 left one lease open and returned HTTP 503 on drain. The updated router recovered on its second release attempt and drained all three slots. A separate CPU test exercised checkpoint transfer, activation and the next turn with a simulated model. **Live Studio verification is pending.** [Tests](tests/test_lease_recovery.py) · [Diagnostics](docs/training-reference.md#studio-lease-recovery)
+
+### Upgrading from v0.2.0
+
+The following instructions cover the lease change in the development branch. The [release plan](docs/v0.3.0-plan.md) tracks work still under evaluation.
+
+| If you maintain… | What to do |
+| --- | --- |
+| A starter recipe | Keep the same inventory, concurrency, training settings and checkpoint format. Upgrade the proxy and Mac worker together between runs. |
+| A pinned integration | Update the submodule and any launcher revision checks to the same tested commit. Reapply local patches in order and verify the imported checkout on both hosts. |
+| A per-turn scheduler | Keep the logical session and its token history across turns. Let DIYRL manage physical acquisition IDs and cleanup. Retain your release timing policy. Remove any workaround that repeats generation to recover a slot. |
+| Direct worker calls or access-log parsing | Hybrid worker paths now use a distinct `acq-<uuid>-<session suffix>` for each acquisition. Treat HTTP 202 as pending and 204 as released. The proxy's logical session routes remain unchanged. |
+| A custom loss or pack planner | Keep the existing integration for now. [Skipping zero-gradient work](experiments/static_context/zero-gradient-packing.md) is a proposal. There is no released replacement for downstream scheduling patches yet. |
+
+Before resuming a long run, exercise a dropped release and an in-place policy refresh. Check the next turn's version, zero pending and unresolved releases, and one native generation per request. The router exposes `lease_cleanup` on authenticated `/hybrid/status`. Successful drains also report numeric counters and maximum observed event-loop lag in the phase log and W&B.
+
+To roll back the lease change, stop the test between runs, restore the previous proxy and worker revisions together and resume from the last complete optimizer checkpoint. The old router can still fail on an unconfirmed release.
+
+## v0.2.0 (2026-12-17)
+
+- Added opt-in static CP=2 for Qwen3.5-4B on two DGX Sparks, with head-sharded linear attention, packed sequences and conditional optimizer eviction to SSD.
+- Added prepared SFT and RL updates with masked labels and a custom policy-loss reducer. The shorter-context starter recipes still use data parallelism on two Sparks.
+- Moved GB10 adaptations into DIYRL and pinned upstream Slime and Dressage. Kept the Megatron revision unchanged.
+- Added automatic Qwen3.5 cache sizing, support for up to 32 serving slots and optional persistent Spark servers between training phases.
+
+[GitHub release and build details](https://github.com/maziars/DIYRL/releases/tag/v0.2.0) · [Training and resume checks](docs/qualification.md#v020-trainer-and-resume-checks) · [Earlier releases](https://github.com/maziars/DIYRL/releases)
