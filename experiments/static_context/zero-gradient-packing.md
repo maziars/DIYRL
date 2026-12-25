@@ -4,6 +4,8 @@
 
 A zero-advantage trajectory can contribute **zero to the numerator and still count in the denominator**. Select work for the learner only after the objective has assigned weights to the entire update. This saves forward and backward computation on eligible segments. It leaves generation, prompt groups, filtering and the logical training batch unchanged.
 
+[Proposed CP=1 and DP=2 extension](sparse-parallelism.md) · [CPU scheduling replay](sparse-parallelism.md#cpu-scheduling-evidence)
+
 ## Separate three decisions
 
 1. **The caller defines the objective.** Validate all rewards, compute final advantages using complete groups, and apply the caller's masks. Preserve scored failures in group statistics. A failed attempt can have negative advantage and must train. Never infer an advantage from the reward field.
