@@ -53,6 +53,7 @@ Use a disposable local cache on the same volume as the two BF16 model directorie
 python -u experiments/qwen35_mlx/lease_refresh.py "$FIRST" "$SECOND" --cache "$LOCAL_CACHE/leases"
 python -u experiments/qwen35_mlx/snapshot_pressure.py "$FIRST" --cache "$LOCAL_CACHE/pressure"
 python -u experiments/qwen35_mlx/snapshot_pressure.py "$FIRST" --cache "$LOCAL_CACHE/abort" --capacities 128 --modes 1 --count 160 --length 8193 --cancel
+python -u experiments/qwen35_mlx/retract_pressure.py "$FIRST" --cache "$LOCAL_CACHE/retraction"
 python -u experiments/qwen35_mlx/width_gate.py "$FIRST" --cache "$LOCAL_CACHE/width"
 ```
 
