@@ -356,8 +356,8 @@ class HybridRouterClient(GB10RouterClient):
                         raise HTTPException(503, episode.release_error)
                     if self.atomic_cohort and self.cohort is None:
                         raise HTTPException(409, "Synchronous generation cohort is closed")
-                    if episode.closing or monotonic() >= episode.deadline:
-                        raise HTTPException(409, "Trajectory has closed or expired")
+                    if episode.abort_requested or episode.closing or monotonic() >= episode.deadline:
+                        raise HTTPException(409, "Trajectory has closed, expired or been cancelled")
                     new_tokens = self._turn_budget(episode.target, prompt_tokens, requested)
                     if episode.releasing:
                         await asyncio.shield(episode.releasing)
@@ -378,6 +378,8 @@ class HybridRouterClient(GB10RouterClient):
                             try:
                                 response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
                             except httpx.TransportError:
+                                if episode.abort_requested or episode.closing or monotonic() >= episode.deadline:
+                                    raise
                                 response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
                             if response.status_code in {429, 503}:
                                 excluded.add(worker.worker_id)
@@ -394,7 +396,8 @@ class HybridRouterClient(GB10RouterClient):
                                 self._fault(worker, "native lease returned a different policy")
                                 raise HTTPException(502, "Native lease returned a different policy")
                         # The driver can close admission during the Mac lease RPC.
-                        if worker.accepting and not episode.closing:
+                        if (worker.accepting and not episode.closing and not episode.abort_requested
+                                and monotonic() < episode.deadline):
                             return worker, new_tokens
                     else:
                         self._expire()
@@ -529,9 +532,11 @@ class HybridRouterClient(GB10RouterClient):
         if abort_all:
             raise ValueError("Hybrid generation aborts requests by trajectory and request ID")
         episode = self.episodes.get(routing_key)
-        if episode and episode.worker and episode.request_id == request_id:
+        if episode and episode.request_id == request_id:
             episode.abort_requested = True
-            await self._abort_native(routing_key, episode.worker, request_id)
+            self.changed.set()
+            if episode.worker and request_id in episode.dispatched:
+                await self._abort_native(routing_key, episode.worker, request_id)
         return {"success": True, "rid": request_id, "request_id": request_id}
 
     async def drop(self, session: str, *, finish: bool = False) -> dict | None:
@@ -544,7 +549,7 @@ class HybridRouterClient(GB10RouterClient):
         episode.closing = True
         self.changed.set()
         if episode.request_id is not None:
-            if episode.worker:
+            if episode.worker and episode.request_id in episode.dispatched:
                 with suppress(httpx.HTTPError):
                     await self._abort_native(session, episode.worker, episode.request_id)
             return None

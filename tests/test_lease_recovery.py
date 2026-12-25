@@ -377,3 +377,37 @@ class LeaseRecoveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as failed:
             await self.drain()
         self.assertIn("uncertain", failed.exception.detail)
+
+    async def test_abort_while_queued_does_not_dispatch(self):
+        self.pool.register("busy", TARGET)
+        await self.pool.generate([3], {}, routing_key="busy", request_id="busy", logprob_start_len=-1)
+        queued = asyncio.create_task(self.turn())
+        await asyncio.sleep(0)
+        self.assertFalse(queued.done())
+        await self.pool.abort_request("first", routing_key="episode")
+        with self.assertRaises(HTTPException):
+            await asyncio.wait_for(queued, 1)
+        self.assertEqual(self.generated, [("busy", OLD)])
+        self.assertEqual(len(self.paths("POST")), 1)
+
+    async def test_abort_during_put_releases_without_sampling(self):
+        started, allow = asyncio.Event(), asyncio.Event()
+
+        async def slow_put(request):
+            response = await self.transport.handle_async_request(request)
+            if request.method == "PUT":
+                started.set()
+                await asyncio.wait_for(allow.wait(), 2)
+            return response
+
+        self.fault = slow_put
+        task = asyncio.create_task(self.turn())
+        await asyncio.wait_for(started.wait(), 2)
+        await self.pool.abort_request("first", routing_key="episode")
+        allow.set()
+        with self.assertRaises(HTTPException):
+            await task
+        await self.drain()
+        self.assertEqual(self.paths("POST"), [])
+        self.assertEqual(self.paths("DELETE"), self.paths("PUT"))
+        self.assertEqual(self.worker.trajectories.occupied, 0)
