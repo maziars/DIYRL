@@ -4,6 +4,7 @@ import unittest
 
 import torch
 
+from experiments.static_context.compare_sparse import norm_change, validate_fixture
 from experiments.static_context.compare_updates import check_gradients, compare
 
 
@@ -35,6 +36,21 @@ class GradientControls(unittest.TestCase):
         check_gradients(compare(ref, doubled, "half-denominator"))
         with self.assertRaisesRegex(ValueError, "Gradient"):
             check_gradients(compare(ref, doubled, "matched"))
+
+    def test_full_gradient_length_is_checked_independently_of_cosine(self):
+        self.assertEqual(norm_change(2.0, 1.0), dict(ratio=0.5, signed_delta=-1., relative_error=0.5))
+        self.assertIsNone(norm_change(0., 0., max_relative_error=0.)["ratio"])
+        for a, b in ((1., 2.), (1., 0.), (0., 1.), (-1., -1.), (float("nan"), 1.), (1., float("inf"))):
+            with self.subTest(norms=(a, b)), self.assertRaises(ValueError):
+                norm_change(a, b, max_relative_error=0.02)
+        self.assertAlmostEqual(norm_change(1., 1.01, max_relative_error=0.02)["ratio"], 1.01)
+
+    def test_fixture_checks_absolute_scale_and_scheduler_progress(self):
+        validate_fixture(2, 14, 0.)
+        validate_fixture(3, 21, 0.25)
+        for step, samples, norm in ((1, 2, 5.), (1, 7, 0.), (2, 14, 1e-10), (3, 15, 0.25)):
+            with self.assertRaises(ValueError):
+                validate_fixture(step, samples, norm)
 
     def test_changed_score_ownership_rejected(self):
         a = {"coverage": torch.tensor([0, 1, 1])}
