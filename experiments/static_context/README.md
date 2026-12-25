@@ -74,3 +74,32 @@ python3 -u experiments/static_context/benchmark.py > "$RUN_RANK_DIR/console.log"
 The first step initializes Adam. Repeat a shape to separate first-use compilation from steady execution. The benchmark records synchronized phase boundaries, peak allocated and reserved GiB, and Linux MemAvailable sampled every 0.5 seconds in `memory.jsonl`. The `forward` mark is after any spill. `backward` starts after the loss is computed. `sync` starts final gradient synchronization. `reduced` ends it. `optimizer` follows verified reload, and `complete` includes the optimizer step and metric reduction. Sum multiple forward and backward intervals within one update. Compare critical-path time using the slower rank. `tidy` clears unused allocator blocks before timing. `dense` supervises one in four response positions, excluding the added tail.
 
 RL uses the production Slime loss and telemetry with artificial behavior scores of −1.5 and synthetic advantages. These cases measure capacity and do not evaluate policy quality. For a real RL update, use recorded behavior scores and precomputed advantages with the prepared learner or run the online recipe.
+
+## v0.3.0 qualification
+
+Use the same pinned trainer and rank environment described above. In each command, start **both** ranks with the same options unless the example explicitly permits one Spark. Use a new job directory for each invocation. Each probe writes JSON and sampled tensors in the per-host log directory and uses the local checkpoint root for spill files or native checkpoints. These are synthetic controls with full BF16 parameters.
+
+For a three-update CP=2 comparison, run the first command twice to establish repeat variation. Run the second from the same initial checkpoint. After both shards have reached shared storage, use the third command with the **complete** native training tree.
+
+```bash
+python3 -u experiments/static_context/qualify_sparse.py
+python3 -u experiments/static_context/qualify_sparse.py --skip --save 2
+python3 -u experiments/static_context/qualify_sparse.py --skip --resume /shared/sparse/diyrl/train
+```
+
+Compare the rank-zero directories in a CPU process with PyTorch. The Adam oracle applies to the first two updates with the probe's optimizer settings. The resume starts at update 3.
+
+```bash
+python3 experiments/static_context/compare_sparse.py /logs/dense /logs/repeat /logs/skipped --verify-adam
+python3 experiments/static_context/compare_sparse.py /logs/skipped /logs/resumed --steps 3
+```
+
+For CP=1 use `qualify_dp.py` with either one or two learners. It initializes a reference-free learner for a direct fixed-input check. The probe partitions the samples explicitly with Slime. The prepared JSONL CLI continues to use CP equal to the number of learners. The last case below uses **two** learners and deliberately forces only one local microbatch over its resident limit. Verify that the other rank follows the same transfer schedule.
+
+```bash
+python3 -u experiments/static_context/qualify_dp.py --budget 24576
+python3 -u experiments/static_context/qualify_dp.py --budget 32768
+python3 -u experiments/static_context/qualify_dp.py --budget 1024 --evicted 4096 --lengths 777 911 990 1427
+```
+
+[Development results](../../docs/v0.3.0-results.md) · [Production CLI and compatibility](../../docs/v0.3.0-upgrade.md)

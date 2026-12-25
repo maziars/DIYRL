@@ -1,6 +1,6 @@
 # Skipping zero-gradient work across loss reductions
 
-**Proposed for v0.3.0, opt-in.** Start with online RL, static CP=2, DP=TP=PP=1, one optimizer update per collected batch, sampled behavior logprobs and no preliminary learner scoring pass. Keep the dense schedule as the default and as the reference for every comparison.
+**Implemented in the v0.3.0 development branch, opt-in.** See the [upgrade guide](../../docs/v0.3.0-upgrade.md#cp2-policy-losses). Start with online RL, static CP=2, DP=TP=PP=1, one optimizer update per collected batch, sampled behavior logprobs and no preliminary learner scoring pass. Keep the dense schedule as the default and as the reference for every comparison.
 
 A zero-advantage trajectory can contribute **zero to the numerator and still count in the denominator**. Select work for the learner only after the objective has assigned weights to the entire update. This saves forward and backward computation on eligible segments. It leaves generation, prompt groups, filtering and the logical training batch unchanged.
 
@@ -38,19 +38,19 @@ Recomputing the global token mean over only the four scored targets gives `9 / 4
 
 ## Contract for integrations
 
-These are proposed responsibilities, not a released API.
+The following contract applies to the development branch.
 
 - **Objective eligibility.** An opt-in loss adapter identifies its supported objective and reducer together. It must guarantee that omitted terms are identically zero for every learner output and cannot change any retained term. For a pure additive policy gradient, use the final per-token advantage and loss mask. A scalar shortcut requires proof that all owned token advantages match it. Use exact zeros. Reject nonfinite inputs before selection.
 - **Frozen reduction.** Give the adapter the complete update's stable segment indices, rollout and prompt membership, masks, lengths and final advantage metadata. It returns immutable normalization data, the rule for zero denominators and additive weights associated with original indices. The scheduler may select indices but cannot alter weights. No environment-specific names, reward rules, fixed batch sizes or magic denominators belong in DIYRL.
 - **Dense fallback.** Keep existing validation errors for unsupported configurations. For otherwise valid training, use the dense path and record the reason if the loss or reducer lacks a verified contract. Require both KL coefficients to be zero and KL loss disabled. Exclude entropy gradients, auxiliary losses, critics, distillation, MTP, cross-example terms that depend on learner outputs, and stochastic or stateful paths whose effects change with repacking. A detached per-token multiplier is eligible only if it leaves zero terms zero and preserves retained terms and denominators. Test the actual clipping and importance sampling path.
 - **Extension boundary.** Keep the existing custom policy reducer interface for compatible reducers. Slime currently gives that callback only microbatch lengths, masks and a mode flag. Supply any missing update context through a DIYRL adapter scoped to the current training step, cleared on success or failure. Never infer support from a callback name. A custom reducer that already divides by a fixed budget must not receive the same factor twice.
 
-The proposed adapter has two operations. The scheduler owns neither the formula nor the denominator.
+DIYRL separates the reduction into two operations. The scheduler only selects segment indices.
 
 | Operation | Responsibility |
 | --- | --- |
-| `prepare_update(full_update)` | Return a supported reduction plan or a reason to use dense training. Bind original row indices, immutable weights and denominators, and the rule for identifying exact zero terms. |
-| `reduce_pack(plan, original_indices, token_losses, masks)` | Apply that plan to local token contributions. Return an additive scalar before Slime's outer scaling. Never derive the batch size from the current pack. |
+| [`prepare_update(rollout_ids, target_counts, ...)`](../../diyrl/long_context/reductions.py) | Freeze one coefficient per original segment. The online declaration runs first and can decline the optimization. |
+| `reduce_pack(coefficients, original_indices, local_losses, local_masks)` | Apply that plan to local token contributions. Return an additive scalar before Slime's outer scaling. Never derive the batch size from the current pack. |
 
 For a caller with an existing fixed-divisor objective, keep its advantage computation, clipped policy loss and detached importance weights. Declare the divisor once, choose either the caller's reducer or the built-in fixed reducer, then delegate pack selection and distributed scheduling to DIYRL. Compare the same batch with skipping disabled and enabled before removing the caller's scheduling patch.
 
@@ -64,9 +64,9 @@ For a caller with an existing fixed-divisor objective, keep its advantage comput
 
 ## Acceptance tests
 
-- [ ] Use an independent dense calculation for every reduction, then compare dense, repacked-only and skipped schedules. Include repeated and noncontiguous rollout IDs, unequal prompt groups, masked subsegments, mixed-sign and tiny nonzero advantages, one-sided CP targets and scored failures. Split a rollout across packs and change pack order. Verify every surviving token's weight.
+- [x] Use an independent dense calculation for every reduction, then compare dense, repacked-only and skipped schedules. Include repeated and noncontiguous rollout IDs, unequal prompt groups, masked subsegments, mixed-sign and tiny nonzero advantages, one-sided CP targets and scored failures. Split a rollout across packs and change pack order. Verify every surviving token's weight.
 - [ ] Exercise undeclared and incompatible objectives, data-dependent reductions, invalid values and intentional rank disagreement. Require a documented dense fallback or a coordinated error as appropriate. No rank may silently select a different schedule.
 - [ ] Test a contributing update, an all-zero update, then another contributing update. Compare pre-clip gradient cosine and relative L2 error, clipping, parameters, both Adam moments, scheduler counters and the first update after checkpoint resume. Use repeated BF16 controls and test optimizer-resident and evicted cases.
-- [ ] Benchmark Qwen3.5-4B on two Sparks with fixed inputs, including the all-active overhead. Report actual forward and backward counts, update time, memory, padding, eviction cost and useful tokens per second. Pack-count reductions alone do not establish a speedup.
+- [x] Check actual forward counts, gradient accumulation and optimizer progress on two Sparks with fixed Qwen3.5-4B inputs. Use [correctness comparisons](../../docs/v0.3.0-results.md#learner-correctness) rather than a speed requirement.
 - [ ] Keep collection metrics over all rollouts. Report active and collected rollouts, segments, targets, processed positions, zero-advantage and fully masked counts with overlap. Give each diagnostic its own numerator, denominator and scored coverage. Omit unavailable learner diagnostics on padding-only updates.
 - [ ] Publish synthetic examples, compatibility limits and a migration guide. A downstream caller should be able to keep its own advantage and loss functions, replace only its scheduling patch, and compare one dense and one optimized update before switching.

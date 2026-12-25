@@ -44,3 +44,15 @@ python3 experiments/qwen35_mlx/prefix_gate.py results/matrix.json --grid 512 \
 ```
 
 Run the matrix on the serving machine to hash its local checkpoint. A strict gate compares sampled and queried token scores on matched prefixes and requires a real cache hit. Similarity across hardware is a separate comparison and can be measured with `--other` and `--other-grid`. [Matrix](prefix_matrix.py) · [Acceptance checks](prefix_gate.py) · [Native MLX probe](native_probe.py)
+
+## v0.3.0 development probes
+
+Use a disposable local cache on the same volume as the two BF16 model directories. These probes hard-link their input files and write native logs to the per-host log directory. Both checkpoints must have the same config and tokenizer and different weights. Use a fresh cache directory and a fresh run per command. Include the checkout and its pinned Dressage package on the Python path.
+
+```bash
+python -u experiments/qwen35_mlx/lease_refresh.py "$FIRST" "$SECOND" --cache "$LOCAL_CACHE/leases"
+python -u experiments/qwen35_mlx/snapshot_pressure.py "$FIRST" --cache "$LOCAL_CACHE/pressure"
+python -u experiments/qwen35_mlx/width_gate.py "$FIRST" --cache "$LOCAL_CACHE/width"
+```
+
+The pressure test compares 128 and 256 recurrent slots with reclamation off and on. The width probe temporarily allows 64 requests in its own process and checks actual prefix reuse and greedy scores at long boundaries. Do not infer a production concurrency setting from this probe. [Results and remaining limits](../../docs/v0.3.0-results.md#experimental-studio-width)

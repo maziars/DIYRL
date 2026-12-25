@@ -8,11 +8,18 @@ The hybrid router can recover when a Mac completes a turn but the request to fre
 
 The router keeps the slot reserved until the worker confirms release. An unresolved release, uncertain generation or policy mismatch still blocks publication. The trainer now reports the first failure at the policy barrier.
 
-In a CPU loopback test with three replies and a 5.23-second proxy stall, v0.2.0 left one lease open and returned HTTP 503 on drain. The updated router recovered on its second release attempt and drained all three slots. A separate CPU test exercised checkpoint transfer, activation and the next turn with a simulated model. **Live Studio verification is pending.** [Tests](tests/test_lease_recovery.py) · [Diagnostics](docs/training-reference.md#studio-lease-recovery)
+In a CPU loopback test with three replies and a 5.23-second proxy stall, v0.2.0 left one lease open and returned HTTP 503 on drain. The updated router recovered on its second release attempt and drained all three slots. A separate CPU test exercised checkpoint transfer, activation and the next turn with a simulated model. The live 32-slot Studio worker passed two in-place reloads and recovered both a dropped release and a lost acknowledgement. [Tests](tests/test_lease_recovery.py) · [Diagnostics](docs/training-reference.md#studio-lease-recovery)
+
+### Serving and training controls
+
+- The Qwen3.5 MLX plugin reclaims eligible recurrent snapshots through the radix cache. With 128 slots, a 320-request pressure test went from 217 missed snapshots to zero. The production concurrency cap remains 32.
+- The optional `--offload-timeline-reads` proxy patch keeps large non-draining timeline copies and JSON conversion off the event loop. It leaves the pinned submodule untouched.
+- The 4B CP=1 recipes can size an individual training segment independently of the padded pack on each GPU. Both DP ranks coordinate optimizer residency. The historical 24,576-token defaults are unchanged.
+- In single-update CP=2 RL, `--skip-zero-gradient` can avoid learner computation for zero-contribution segments after full-group advantage calculation. New policy reductions include per-rollout means, fixed divisors and a global token mean. The native reduction remains the default.
 
 ### Upgrading from v0.2.0
 
-The following instructions cover the lease change in the development branch. The [release plan](docs/v0.3.0-plan.md) tracks work still under evaluation.
+[Upgrade instructions](docs/v0.3.0-upgrade.md) · [Development measurements](docs/v0.3.0-results.md). The [release plan](docs/v0.3.0-plan.md) tracks work still under evaluation.
 
 | If you maintain… | What to do |
 | --- | --- |
@@ -20,7 +27,7 @@ The following instructions cover the lease change in the development branch. The
 | A pinned integration | Update the submodule and any launcher revision checks to the same tested commit. Reapply local patches in order and verify the imported checkout on both hosts. |
 | A per-turn scheduler | Keep the logical session and its token history across turns. Let DIYRL manage physical acquisition IDs and cleanup. Retain your release timing policy. Remove any workaround that repeats generation to recover a slot. |
 | Direct worker calls or access-log parsing | Hybrid worker paths now use a distinct `acq-<uuid>-<session suffix>` for each acquisition. Treat HTTP 202 as pending and 204 as released. The proxy's logical session routes remain unchanged. |
-| A custom loss or pack planner | Keep the existing integration for now. [Skipping zero-gradient work](experiments/static_context/zero-gradient-packing.md) is a proposal. There is no released replacement for downstream scheduling patches yet. |
+| A custom loss or pack planner | Review the [reduction contract](experiments/static_context/zero-gradient-packing.md). Keep custom advantages and rewards in the caller. Remove a local scheduling override before trying the new scheduler. Verify both paths on a fixed update. |
 
 Before resuming a long run, exercise a dropped release and an in-place policy refresh. Check the next turn's version, zero pending and unresolved releases, and one native generation per request. The router exposes `lease_cleanup` on authenticated `/hybrid/status`. Successful drains also report numeric counters and maximum observed event-loop lag in the phase log and W&B.
 

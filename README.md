@@ -4,7 +4,9 @@ Train agentic LLMs in ALFWorld on one or two NVIDIA DGX Sparks, optionally with 
 
 ## What's new
 
-**v0.3.0 is in development.** The hybrid router now retries a lost Mac slot release without regenerating the completed turn. A delayed release cannot free a newer slot in the same session. CPU tests passed across a policy change. Live Studio verification is pending. [Upgrade notes for integrations](CHANGELOG.md#upgrading-from-v020) · [Release plan](docs/v0.3.0-plan.md)
+**v0.3.0 is in development.** The Mac worker can reclaim recurrent cache slots, and the router can recover a lost release without replaying a completed turn. You can tune training segment length separately from the CP=1 pack budget. On two Sparks, an opt-in CP=2 scheduler skips zero-gradient work while preserving the original loss normalization.
+
+[What's changed and how to upgrade](docs/v0.3.0-upgrade.md) · [Hardware checks](docs/v0.3.0-results.md) · [Remaining work](docs/v0.3.0-plan.md)
 
 **[v0.2.0](https://github.com/maziars/DIYRL/releases/tag/v0.2.0) is the current release.** It added [long-context Qwen3.5-4B training on two Sparks](docs/long-context.md) and moved the Spark adaptations into DIYRL so it can use pinned upstream Slime and Dressage. The setup below uses this release.
 
