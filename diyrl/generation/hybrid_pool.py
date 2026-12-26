@@ -31,6 +31,8 @@ from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, acquisit
 
 logger = logging.getLogger(__name__)
 Backend = Literal["mac", "cuda"]
+# Distinct from "no capacity": the membership change already happened.
+_RESELECT = object()
 
 
 def _origin(value: str) -> str:
@@ -340,6 +342,8 @@ class HybridRouterClient(GB10RouterClient):
         finally:
             self.draining.remove(request.backend)
         receipt = {"backend": request.backend, "workers": [worker.worker_id for worker in workers]}
+        if self.shared_router is not None:
+            receipt["router"] = self.shared_router.status()
         if request.backend == "mac":
             receipt["lease_cleanup"] = asdict(self.release_metrics)
         return receipt
@@ -402,7 +406,7 @@ class HybridRouterClient(GB10RouterClient):
             if all(w.accepting and self.workers.get(w.worker_id) is w for w in choices):
                 raise
             smg.counters["stale"] += 1
-            return None
+            return _RESELECT
         waited = False
         while True:
             if episode.abort_requested or episode.closing or monotonic() >= episode.deadline:
@@ -416,7 +420,7 @@ class HybridRouterClient(GB10RouterClient):
                     or any(lag < best for lag, _ in current)):
                 self._finish_selection(episode)
                 smg.counters["stale"] += 1
-                return None
+                return _RESELECT
             if selected.reserved < selected.ready.slots:
                 return selected
             if not waited:
@@ -446,6 +450,8 @@ class HybridRouterClient(GB10RouterClient):
                             return worker, new_tokens
                         await asyncio.shield(self._start_release(session, episode))
                     elif worker := await self._destination(episode, excluded, input_ids, new_tokens, auxiliary):
+                        if worker is _RESELECT:
+                            continue
                         worker.reserved += 1
                         episode.worker = worker
                         if worker.ready.backend == "mac":
@@ -549,7 +555,11 @@ class HybridRouterClient(GB10RouterClient):
         worker = None
         try:
             requested = sampling_params.get("max_new_tokens") or 0
+            started = monotonic()
             worker, budget = await self._acquire(routing_key, episode, input_ids, requested, auxiliary)
+            if self.shared_router is not None:
+                self.shared_router.counters["admission_seconds"] += monotonic() - started
+                self.shared_router.counters["auxiliary" if auxiliary else "actor"] += 1
             if budget != requested:
                 sampling_params = {**sampling_params, "max_new_tokens": budget}
             client, endpoint = self._endpoint(routing_key, worker)

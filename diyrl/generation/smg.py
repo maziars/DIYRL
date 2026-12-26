@@ -76,7 +76,8 @@ class SharedRouter:
         self.adapters: dict[str, Adapter] = {}
         self.tickets: dict[str, Ticket] = {}
         self.tasks = set()
-        self.counters = dict(selected=0, stale=0, capacity_waits=0, constrained=0, errors=0)
+        self.counters = dict(selected=0, stale=0, capacity_waits=0, constrained=0, errors=0,
+                             actor=0, auxiliary=0, admission_seconds=0.)
 
     def status(self):
         return dict(self.counters, pending=len(self.tickets), members=len(self.adapters),
