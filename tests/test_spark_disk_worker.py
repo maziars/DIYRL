@@ -29,6 +29,28 @@ class SparkDiskWorkerTest(unittest.IsolatedAsyncioTestCase):
                                       base_url="http://worker", headers={"Authorization": "Bearer test"})
         self.addAsyncCleanup(self.http.aclose)
 
+    async def test_local_native_requests_never_reuse_an_idle_connection(self):
+        connections = []
+
+        async def serve(reader, writer):
+            connections.append(writer.get_extra_info("peername"))
+            try:
+                while await reader.readline():
+                    while await reader.readline() not in (b"\r\n", b""):
+                        pass
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK")
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            for _ in range(2):
+                response = await self.worker.client.post(f"http://127.0.0.1:{port}/generate")
+                self.assertEqual(response.text, "OK")
+        self.assertEqual(len(set(connections)), 2)
+
     def ready(self, index):
         self.worker.version = version(index)
         self.worker.process = SimpleNamespace(pid=123, returncode=None)

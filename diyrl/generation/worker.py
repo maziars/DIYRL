@@ -31,6 +31,14 @@ from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, Trajecto
 logger = logging.getLogger(__name__)
 
 
+def native_client(timeout: float) -> httpx.AsyncClient:
+    # Both controllers call their local non-streaming engine over loopback.
+    # Bursty traffic can reuse a socket just as SGLang closes it. A lost
+    # response cannot be retried safely, so never pool idle native sockets.
+    return httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=5), trust_env=False,
+                             limits=httpx.Limits(max_keepalive_connections=0))
+
+
 class CheckpointCache:
     def __init__(self, root: Path, keep_activated: int | None = None):
         self.root = root.resolve()
@@ -130,7 +138,7 @@ class MacSGLang:
         self.in_flight = 0
         self.idle = asyncio.Event()
         self.idle.set()
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=5), trust_env=False)
+        self.http = native_client(timeout)
 
     @property
     def ready(self) -> bool:

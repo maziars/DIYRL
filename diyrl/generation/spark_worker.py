@@ -20,7 +20,7 @@ import uvicorn
 from .protocol import Filename, Manifest, Version, manifest_digest, validate_generation
 from .qwen35_serving import CUDA_WIDTHS, SPARK_MAMBA_KV_RATIO, SPARK_MEMORY_FRACTION, TRITON_KV_SPLITS, token_budget
 from .spark_residency import native_phase, release_cache, reload_and_resume
-from .worker import CheckpointCache
+from .worker import CheckpointCache, native_client
 
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ class SparkWorker:
         self.idle = asyncio.Event()
         self.idle.set()
         self.lock = asyncio.Lock()
-        self.client = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(timeout, connect=5))
+        self.client = native_client(timeout)
         self.url = None
 
     def status(self):
