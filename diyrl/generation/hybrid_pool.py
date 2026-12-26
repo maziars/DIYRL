@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 import hmac
 import json
@@ -22,6 +22,7 @@ import uvicorn
 from diyrl.gb10.proxy import GB10RouterClient, tito_app
 from diyrl.profiles import PROFILES, QWEN3
 
+from . import router_options
 from .protocol import Version, WorkerID
 from .config import synchronous_rollouts, uses_spark_disk_workers
 from .lease_cleanup import ReleaseMetrics, release_lease
@@ -94,6 +95,7 @@ class Episode:
     worker: Worker | None = None
     acquisition: str | None = None
     request_id: str | None = None
+    selection_done: asyncio.Event | None = None
     dispatched: set[str] = field(default_factory=set)
     abort_requested: bool = False
     releasing: asyncio.Task | None = None
@@ -109,7 +111,8 @@ class HybridRouterClient(GB10RouterClient):
         self, mac_origin: str | None, token: str, *, request_timeout: float = 175, admission_timeout: float = 600,
         trajectory_timeout: float = TRAJECTORY_TIMEOUT, cohort_origins: dict[str, str] | None = None,
         individual_admission: bool = False, require_exact_policy: bool = False,
-        router_origin: str = "http://127.0.0.1", **transport_options,
+        router_origin: str = "http://127.0.0.1", release_after_turn: bool = False,
+        shared_router=None, **transport_options,
     ):
         if not token:
             raise ValueError("The generation worker token file is empty")
@@ -124,6 +127,10 @@ class HybridRouterClient(GB10RouterClient):
             if (len(origins) != len(self.disk_origins) or len(origins - {self.mac_origin}) not in (1, 2)
                     or (self.mac_origin is not None and self.mac_origin not in origins)):
                 raise ValueError("Expected one or two distinct Spark origins and the configured Mac, if present")
+        if shared_router is not None and self.disk_origins is None:
+            raise ValueError("A shared router requires verified disk-sidecar endpoints")
+        self.shared_router = shared_router
+        self.release_after_turn = release_after_turn or shared_router is not None
         self.atomic_cohort = self.disk_origins is not None and not individual_admission
         self.require_exact_policy = self.atomic_cohort or require_exact_policy or self.mac_origin is None
         self.token = token
@@ -152,6 +159,10 @@ class HybridRouterClient(GB10RouterClient):
         self.episodes: dict[str, Episode] = {}
         self.draining: set[Backend] = set()
         self.changed = asyncio.Event()
+
+    async def sync_router(self):
+        if self.shared_router is not None:
+            await self.shared_router.sync(self.workers)
 
     def _check_disk_worker(self, name: str, ready: WorkerReady) -> None:
         if (self.disk_origins.get(name) != ready.url or ready.native_version != ready.version
@@ -320,6 +331,9 @@ class HybridRouterClient(GB10RouterClient):
                         break
                     self.changed.clear()
                     await self.changed.wait()
+                # Physical reservations and cleanup, not a management response,
+                # establish that the retiring backend has drained.
+                await self.sync_router()
         except TimeoutError as exc:
             raise HTTPException(504, "Generation backend did not become idle") from exc
         finally:
@@ -329,12 +343,11 @@ class HybridRouterClient(GB10RouterClient):
             receipt["lease_cleanup"] = asdict(self.release_metrics)
         return receipt
 
-    def _choose(self, episode: Episode, excluded: set[str], prompt_tokens: int, new_tokens: int) -> Worker | None:
+    def _eligible(self, episode, excluded, prompt_tokens, new_tokens):
         latest = episode.turns[-1]["version"] if episode.turns else None
-        candidates = []
         for worker in self.workers.values():
             ready = worker.ready
-            if not worker.accepting or worker.reserved >= ready.slots or worker.worker_id in excluded:
+            if not worker.accepting or worker.failed or worker.worker_id in excluded:
                 continue
             if not ready.fits(prompt_tokens, new_tokens):
                 continue
@@ -342,15 +355,70 @@ class HybridRouterClient(GB10RouterClient):
                 lag = policy_lag(ready.version, episode.target)
             except ValueError:
                 continue
-            if latest is not None and lag > policy_lag(latest, episode.target):
-                continue
-            candidates.append((lag, worker.reserved / ready.slots, worker.worker_id, worker))
+            if latest is None or lag <= policy_lag(latest, episode.target):
+                yield lag, worker
+
+    def _choose(self, episode: Episode, excluded: set[str], prompt_tokens: int, new_tokens: int) -> Worker | None:
+        candidates = [
+            (lag, w.reserved / w.ready.slots, w.worker_id, w)
+            for lag, w in self._eligible(episode, excluded, prompt_tokens, new_tokens)
+            if w.reserved < w.ready.slots
+        ]
         return min(candidates)[-1] if candidates else None
 
-    async def _acquire(self, session: str, episode: Episode, prompt_tokens: int, requested: int) -> tuple[Worker, int]:
+    @staticmethod
+    def _finish_selection(episode):
+        if episode.selection_done is not None:
+            episode.selection_done.set()
+            episode.selection_done = None
+
+    async def _destination(self, episode, excluded, ids, budget, auxiliary):
+        """Constrain the policy first. Only the selected endpoint may claim a slot."""
+        smg = self.shared_router
+        if smg is None:
+            return self._choose(episode, excluded, len(ids), budget)
+        self._finish_selection(episode)
+        eligible = list(self._eligible(episode, excluded, len(ids), budget))
+        if not eligible:
+            return None
+        best = min(lag for lag, _ in eligible)
+        choices = [w for lag, w in eligible if lag == best]
+        model = choices[0].ready.version
+        # The pin filters by model, not by per-request maximum length or
+        # temporary controller exclusions. Resolve such a constrained subset
+        # locally before issuing any ticket. Never rerank a completed choice.
+        cohort = [w for w in self.workers.values() if w.accepting and w.ready.version == model]
+        if len(cohort) != len(choices):
+            smg.counters["constrained"] += 1
+            return min((w for w in choices if w.reserved < w.ready.slots),
+                       key=lambda w: (w.reserved / w.ready.slots, w.worker_id), default=None)
+        selected, episode.selection_done = await smg.select(self.workers, model, ids, auxiliary=auxiliary)
+        waited = False
+        while True:
+            if episode.abort_requested or episode.closing or monotonic() >= episode.deadline:
+                raise HTTPException(409, "Trajectory closed during worker selection")
+            # Re-read eligibility after every await. A worker with the same
+            # name, URL and policy can still be a different cache incarnation.
+            current = list(self._eligible(episode, excluded, len(ids), budget))
+            if (not any(w is selected for w in choices)
+                    or not any(w is selected and lag == best for lag, w in current)
+                    or any(lag < best for lag, _ in current)):
+                self._finish_selection(episode)
+                smg.counters["stale"] += 1
+                return None
+            if selected.reserved < selected.ready.slots:
+                return selected
+            if not waited:
+                smg.counters["capacity_waits"] += 1
+                waited = True
+            self.changed.clear()
+            await self.changed.wait()
+
+    async def _acquire(self, session, episode, input_ids, requested, auxiliary):
+        prompt_tokens = len(input_ids)
         excluded = set()
         try:
-            async with asyncio.timeout(self.admission_timeout):
+            async with asyncio.timeout(min(self.admission_timeout, max(0., episode.deadline - monotonic()))):
                 while True:
                     if episode.release_error:
                         raise HTTPException(503, episode.release_error)
@@ -365,7 +433,7 @@ class HybridRouterClient(GB10RouterClient):
                         if worker.accepting and worker.ready.fits(prompt_tokens, new_tokens):
                             return worker, new_tokens
                         await asyncio.shield(self._start_release(session, episode))
-                    elif worker := self._choose(episode, excluded, prompt_tokens, new_tokens):
+                    elif worker := await self._destination(episode, excluded, input_ids, new_tokens, auxiliary):
                         worker.reserved += 1
                         episode.worker = worker
                         if worker.ready.backend == "mac":
@@ -383,6 +451,7 @@ class HybridRouterClient(GB10RouterClient):
                                 response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
                             if response.status_code in {429, 503}:
                                 excluded.add(worker.worker_id)
+                                self._finish_selection(episode)
                                 await asyncio.shield(self._start_release(session, episode))
                                 continue
                             if response.is_error:
@@ -396,9 +465,17 @@ class HybridRouterClient(GB10RouterClient):
                                 self._fault(worker, "native lease returned a different policy")
                                 raise HTTPException(502, "Native lease returned a different policy")
                         # The driver can close admission during the Mac lease RPC.
-                        if (worker.accepting and not episode.closing and not episode.abort_requested
+                        if (worker.accepting and not worker.failed and not episode.closing and not episode.abort_requested
                                 and monotonic() < episode.deadline):
-                            return worker, new_tokens
+                            # An asynchronously published Spark may have become
+                            # eligible while the Studio registered the old policy.
+                            if self.shared_router is None or not any(
+                                lag < policy_lag(worker.ready.version, episode.target)
+                                for lag, _ in self._eligible(episode, excluded, prompt_tokens, new_tokens)
+                            ):
+                                return worker, new_tokens
+                        self._finish_selection(episode)
+                        await asyncio.shield(self._start_release(session, episode))
                     else:
                         self._expire()
                         self.changed.clear()
@@ -440,7 +517,7 @@ class HybridRouterClient(GB10RouterClient):
 
     async def generate(
         self, input_ids, sampling_params, *, routing_key=None, request_id=None, worker_url=None,
-        return_logprob=True, **kwargs,
+        return_logprob=True, auxiliary=False, **kwargs,
     ):
         if not return_logprob:
             raise HTTPException(422, "Hybrid generation requires sampled-token logprobs")
@@ -458,7 +535,7 @@ class HybridRouterClient(GB10RouterClient):
         worker = None
         try:
             requested = sampling_params.get("max_new_tokens") or 0
-            worker, budget = await self._acquire(routing_key, episode, len(input_ids), requested)
+            worker, budget = await self._acquire(routing_key, episode, input_ids, requested, auxiliary)
             if budget != requested:
                 sampling_params = {**sampling_params, "max_new_tokens": budget}
             client, endpoint = self._endpoint(routing_key, worker)
@@ -486,6 +563,9 @@ class HybridRouterClient(GB10RouterClient):
                 raise HTTPException(502, "Generated response did not match the verified native policy")
             reply.meta_info["weight_version"] = ready.version
             reply.output_versions = [ready.version] * len(reply.output_ids)
+            if auxiliary:
+                # Helpers are version checked but have no trained actor tokens.
+                return reply
             turn_prefix = f"dressage-{routing_key}-"
             turn_id = request_id.removeprefix(turn_prefix).rpartition("-")[0] if request_id.startswith(turn_prefix) else ""
             episode.turns.append({
@@ -515,9 +595,10 @@ class HybridRouterClient(GB10RouterClient):
                     await self._abort_native(routing_key, worker, request_id)
             raise
         finally:
+            self._finish_selection(episode)
             episode.request_id = None
             episode.abort_requested = False
-            if episode.closing or worker is None or not worker.accepting:
+            if self.release_after_turn or episode.closing or worker is None or not worker.accepting:
                 self._start_release(routing_key, episode)
             if episode.closing and episode.worker is None:
                 self._forget(routing_key, episode)
@@ -561,7 +642,8 @@ class HybridRouterClient(GB10RouterClient):
 
     def status(self) -> dict:
         self._expire()
-        return {"workers": {
+        router = {"router": self.shared_router.status()} if self.shared_router is not None else {}
+        return {**router, "workers": {
             worker_id: {
                 **worker.ready.model_dump(), "accepting": worker.accepting, "failed": worker.failed,
                 "first_failure": worker.first_failure,
@@ -583,6 +665,8 @@ class HybridRouterClient(GB10RouterClient):
         for worker in self.workers.values():
             worker.accepting = False
         await asyncio.gather(*(self.drop(session) for session in list(self.episodes)))
+        if self.shared_router is not None:
+            await self.shared_router.close()
         if self.worker_api is not None:
             await self.worker_api.close()
         if self.retry_http is not None:
@@ -600,10 +684,12 @@ def add_hybrid_routes(app: FastAPI, pool: HybridRouterClient) -> None:
     @router.put("/workers/{worker_id}", status_code=204)
     async def open_worker(worker_id: WorkerID, ready: WorkerReady):
         pool.open_worker(worker_id, ready)
+        await pool.sync_router()
 
     @router.put("/cohort", status_code=204)
     async def open_cohort(cohort: Cohort):
         pool.open_cohort(cohort)
+        await pool.sync_router()
 
     @router.post("/cohort/drain")
     async def close_cohort():
@@ -647,7 +733,10 @@ def main() -> None:
     parser.add_argument("--request-timeout", type=float, default=175)
     parser.add_argument("--admission-timeout", type=float, default=600)
     parser.add_argument("--trajectory-timeout", type=float, default=TRAJECTORY_TIMEOUT)
+    parser.add_argument("--router-port", type=int, default=router_options.DEFAULT_PORT)
+    router_options.add_options(parser)
     args = parser.parse_args()
+    router_options.validate_options(parser, args, disk_sidecar=uses_spark_disk_workers())
     if not all(math.isfinite(value) and value > 0 for value in (
         args.request_timeout, args.admission_timeout, args.trajectory_timeout,
     )):
@@ -662,8 +751,14 @@ def main() -> None:
                 parser.error("Mac and Spark workers must have distinct IDs")
             origins[mac_id] = args.worker
     router_origin = f"http://127.0.0.1:{args.port}"
+    shared_router = None
+    if args.hybrid_router == "smg":
+        from .smg import SharedRouter
+
+        shared_router = SharedRouter(args)
     pool = HybridRouterClient(
         args.worker, args.token_file.read_text().strip(), capture=args.capture_native,
+        shared_router=shared_router, release_after_turn=args.release_after_turn,
         request_timeout=args.request_timeout, admission_timeout=args.admission_timeout,
         trajectory_timeout=args.trajectory_timeout, cohort_origins=origins, individual_admission=not strict,
         require_exact_policy=strict, router_origin=router_origin,
@@ -672,6 +767,21 @@ def main() -> None:
         args.worker or router_origin, pool, args.checkpoint, local_parsers=True, model=args.model,
         context_length=args.context_length, partial_rollout=not strict, max_partial_rollout_preempts=None if strict else 1,
     )
+    if shared_router is not None:
+        original_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(application):
+            await shared_router.start()
+            try:
+                async with original_lifespan(application) as state:
+                    yield state
+            finally:
+                # Dressage normally closes the client itself.
+                if shared_router.process.returncode is None:
+                    await shared_router.close()
+
+        app.router.lifespan_context = lifespan
     add_hybrid_routes(app, pool)
     uvicorn.run(app, host="127.0.0.1", port=args.port)
 
