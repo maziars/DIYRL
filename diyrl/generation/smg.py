@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import secrets
 import socket
 import sys
@@ -43,6 +44,10 @@ class Adapter:
     router_id: str = ""
 
 
+class SelectionUnavailable(RuntimeError):
+    """No routing callback was accepted. No native request was issued."""
+
+
 class SharedRouter:
     def __init__(self, args):
         self.port = args.router_port
@@ -66,6 +71,7 @@ class SharedRouter:
         self.http = httpx.AsyncClient(**client, timeout=self.settings["request_timeout_secs"],
                                       limits=httpx.Limits(max_connections=None, max_keepalive_connections=96))
         self.process = None
+        self.registry_failed = False
         self.lock = asyncio.Lock()
         self.adapters: dict[str, Adapter] = {}
         self.tickets: dict[str, Ticket] = {}
@@ -77,27 +83,41 @@ class SharedRouter:
                     running=self.process is not None and self.process.returncode is None,
                     **{k: v for k, v in self.settings.items() if k.endswith("threshold")})
 
-    def _check_process(self):
+    def check(self):
+        if self.registry_failed:
+            raise RuntimeError("SMG registry update failed. No further admissions are permitted.")
         if self.process is None or self.process.returncode is not None:
-            raise RuntimeError("The shared SGLang Router stopped. Restart from a verified checkpoint.")
+            raise RuntimeError(
+                f"The shared SGLang Router stopped (exit {getattr(self.process, 'returncode', None)}). "
+                "Check the port and Harmony encoding cache. Restart from a verified checkpoint."
+            )
 
     async def start(self):
         if version("sglang-router") != "0.3.2":
             raise RuntimeError("The hybrid router requires sglang-router==0.3.2")
+        # The ARM image can inherit a root-only tiktoken directory. Respect
+        # an explicit readable offline seed, otherwise use the trainer user's cache.
+        env = os.environ.copy()
+        path = env.get("TIKTOKEN_RS_CACHE_DIR")
+        if not path or not os.access(path, os.R_OK | os.X_OK):
+            base = Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+            cache = base / "diyrl" / "tiktoken-rs"
+            cache.mkdir(parents=True, exist_ok=True)
+            env["TIKTOKEN_RS_CACHE_DIR"] = str(cache)
         # Pass a fresh private credential over a pipe, never in argv or a log file.
         self.process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "diyrl.generation.smg", stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            env={**os.environ, "NO_PROXY": "*", "no_proxy": "*", "TOKIO_WORKER_THREADS": "2",
+            env={**env, "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost", "TOKIO_WORKER_THREADS": "2",
                  "RAYON_NUM_THREADS": "1", "HF_HUB_OFFLINE": "1"},
         )
         try:
-            self.process.stdin.write(json.dumps(dict(self.settings, api_key=self._key)).encode())
+            self.process.stdin.write(json.dumps(dict(self.settings, api_key=self._key, parent_pid=os.getpid())).encode())
             await self.process.stdin.drain()
             self.process.stdin.close()
             async with asyncio.timeout(30):
                 while True:
-                    self._check_process()
+                    self.check()
                     try:
                         rows = await self._rows()
                     except httpx.ConnectError:
@@ -112,7 +132,7 @@ class SharedRouter:
             raise
 
     async def _rows(self):
-        self._check_process()
+        self.check()
         response = await self.admin.get("/workers")
         response.raise_for_status()
         return {row["url"]: row for row in response.json()["workers"]}
@@ -170,29 +190,39 @@ class SharedRouter:
     async def sync(self, workers):
         """Serialize asynchronous registry mutations. Local admission remains authoritative."""
         async with self.lock:
-            self._check_process()
-            wanted = {name: w for name, w in workers.items() if w.accepting and not w.failed}
-            removed = [a for name, a in self.adapters.items() if wanted.get(name) is not a.worker]
-            for adapter in removed:
-                response = await self.admin.delete("/workers/" + adapter.router_id)
-                response.raise_for_status()
-                del self.adapters[adapter.worker.worker_id]
-                await adapter.runner.cleanup()
-            if removed:
-                await self._wait_registry()
-            added = False
-            for name, worker in wanted.items():
-                if name in self.adapters:
-                    continue
-                adapter = await self._bind(worker)
-                self.adapters[name] = adapter
-                response = await self.admin.post("/workers", json={
-                    "url": adapter.url, "model_id": worker.ready.version, "disable_health_check": True,
-                })
-                response.raise_for_status()
-                added = True
-            if added:
-                await self._wait_registry()
+            self.check()
+            try:
+                await self._reconcile(workers)
+            except BaseException:
+                # A cancelled POST/DELETE may still complete. Never trust or
+                # reuse a partly confirmed registry. close() owns all listeners.
+                self.registry_failed = True
+                raise
+
+    async def _reconcile(self, workers):
+        wanted = {name: w for name, w in workers.items() if (w.accepting and not w.failed)
+                  or (w.reserved and name in self.adapters)}
+        removed = [a for name, a in self.adapters.items() if wanted.get(name) is not a.worker]
+        for adapter in removed:
+            response = await self.admin.delete("/workers/" + adapter.router_id)
+            response.raise_for_status()
+            await adapter.runner.cleanup()
+            del self.adapters[adapter.worker.worker_id]
+        if removed:
+            await self._wait_registry()
+        added = False
+        for name, worker in wanted.items():
+            if name in self.adapters:
+                continue
+            adapter = await self._bind(worker)
+            self.adapters[name] = adapter
+            response = await self.admin.post("/workers", json={
+                "url": adapter.url, "model_id": worker.ready.version, "disable_health_check": True,
+            })
+            response.raise_for_status()
+            added = True
+        if added:
+            await self._wait_registry()
 
     async def _send(self, ticket, key):
         try:
@@ -205,12 +235,14 @@ class SharedRouter:
             logger.warning("SMG selector transport failed (%s)", type(exc).__name__)
         finally:
             if not ticket.selected.done():
-                ticket.selected.set_exception(RuntimeError("SMG returned without a worker selection"))
+                ticket.selected.set_exception(SelectionUnavailable("SMG returned without a worker selection"))
 
     async def select(self, workers, model, ids, *, auxiliary):
         # Distinct routing-only namespace for helpers. The engine always gets
         # the exact original IDs. SMG cache_aware ignores X-SMG-Routing-Key.
         await self.sync(workers)
+        if not any(a.worker.ready.version == model and a.worker.accepting for a in self.adapters.values()):
+            raise SelectionUnavailable("Policy retired while determining membership")
         key = secrets.token_hex(24)
         ticket = Ticket(model, [2147483647, *ids] if auxiliary else ids, asyncio.get_running_loop().create_future())
         self.tickets[key] = ticket
@@ -224,6 +256,8 @@ class SharedRouter:
             return worker, ticket.complete
         except BaseException:
             ticket.complete.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             raise
         finally:
             self.tickets.pop(key, None)
@@ -251,15 +285,16 @@ class SharedRouter:
 
 def _run():
     # The proxy owns this child, including on a Linux trainer crash.
+    settings = json.load(sys.stdin)
+    parent = settings.pop("parent_pid")
     if sys.platform == "linux":
         import ctypes
         import signal
-        parent = os.getppid()
-        if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent or parent == 1:
+        if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:
             raise RuntimeError("Failed to bind SMG lifetime to proxy")
     from sglang_router.launch_router import launch_router
     from sglang_router.router_args import RouterArgs
-    launch_router(RouterArgs(**json.load(sys.stdin)))
+    launch_router(RouterArgs(**settings))
 
 
 if __name__ == "__main__":

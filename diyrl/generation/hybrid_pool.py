@@ -96,6 +96,7 @@ class Episode:
     acquisition: str | None = None
     request_id: str | None = None
     selection_done: asyncio.Event | None = None
+    last_served_version: str | None = None
     dispatched: set[str] = field(default_factory=set)
     abort_requested: bool = False
     releasing: asyncio.Task | None = None
@@ -344,7 +345,7 @@ class HybridRouterClient(GB10RouterClient):
         return receipt
 
     def _eligible(self, episode, excluded, prompt_tokens, new_tokens):
-        latest = episode.turns[-1]["version"] if episode.turns else None
+        latest = episode.last_served_version or (episode.turns[-1]["version"] if episode.turns else None)
         for worker in self.workers.values():
             ready = worker.ready
             if not worker.accepting or worker.failed or worker.worker_id in excluded:
@@ -377,7 +378,10 @@ class HybridRouterClient(GB10RouterClient):
         smg = self.shared_router
         if smg is None:
             return self._choose(episode, excluded, len(ids), budget)
+        from .smg import SelectionUnavailable
+
         self._finish_selection(episode)
+        smg.check()
         eligible = list(self._eligible(episode, excluded, len(ids), budget))
         if not eligible:
             return None
@@ -387,16 +391,23 @@ class HybridRouterClient(GB10RouterClient):
         # The pin filters by model, not by per-request maximum length or
         # temporary controller exclusions. Resolve such a constrained subset
         # locally before issuing any ticket. Never rerank a completed choice.
-        cohort = [w for w in self.workers.values() if w.accepting and w.ready.version == model]
+        cohort = [w for w in self.workers.values() if (w.accepting or w.reserved) and w.ready.version == model]
         if len(cohort) != len(choices):
             smg.counters["constrained"] += 1
             return min((w for w in choices if w.reserved < w.ready.slots),
                        key=lambda w: (w.reserved / w.ready.slots, w.worker_id), default=None)
-        selected, episode.selection_done = await smg.select(self.workers, model, ids, auxiliary=auxiliary)
+        try:
+            selected, episode.selection_done = await smg.select(self.workers, model, ids, auxiliary=auxiliary)
+        except SelectionUnavailable:
+            if all(w.accepting and self.workers.get(w.worker_id) is w for w in choices):
+                raise
+            smg.counters["stale"] += 1
+            return None
         waited = False
         while True:
             if episode.abort_requested or episode.closing or monotonic() >= episode.deadline:
                 raise HTTPException(409, "Trajectory closed during worker selection")
+            smg.check()
             # Re-read eligibility after every await. A worker with the same
             # name, URL and policy can still be a different cache incarnation.
             current = list(self._eligible(episode, excluded, len(ids), budget))
@@ -412,7 +423,8 @@ class HybridRouterClient(GB10RouterClient):
                 smg.counters["capacity_waits"] += 1
                 waited = True
             self.changed.clear()
-            await self.changed.wait()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.changed.wait(), 1.)
 
     async def _acquire(self, session, episode, input_ids, requested, auxiliary):
         prompt_tokens = len(input_ids)
@@ -465,6 +477,8 @@ class HybridRouterClient(GB10RouterClient):
                                 self._fault(worker, "native lease returned a different policy")
                                 raise HTTPException(502, "Native lease returned a different policy")
                         # The driver can close admission during the Mac lease RPC.
+                        if self.shared_router is not None:
+                            self.shared_router.check()
                         if (worker.accepting and not worker.failed and not episode.closing and not episode.abort_requested
                                 and monotonic() < episode.deadline):
                             # An asynchronously published Spark may have become
@@ -563,6 +577,7 @@ class HybridRouterClient(GB10RouterClient):
                 raise HTTPException(502, "Generated response did not match the verified native policy")
             reply.meta_info["weight_version"] = ready.version
             reply.output_versions = [ready.version] * len(reply.output_ids)
+            episode.last_served_version = ready.version
             if auxiliary:
                 # Helpers are version checked but have no trained actor tokens.
                 return reply
