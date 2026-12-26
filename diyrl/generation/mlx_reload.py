@@ -15,6 +15,7 @@ from . import mlx_snapshots
 
 
 PLUGIN_NAME = "diyrl_mlx"
+POOL_WRITES_ENV = "DIYRL_MLX_FINISH_POOL_WRITES"
 MODEL_ASSETS = (
     "config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
     "generation_config.json", "vocab.json", "merges.txt", "special_tokens_map.json", "added_tokens.json",
@@ -24,6 +25,7 @@ BUSY = "the scheduler is still draining"
 _MANAGERS = "sglang.srt.managers"
 _MLX = "sglang.srt.hardware_backend.mlx"
 _DISK_UPDATE = f"{_MANAGERS}.scheduler_components.weight_updater.SchedulerWeightUpdaterManager.update_weights_from_disk"
+_POOL_WRITE = f"{_MLX}.model_runner.MlxModelRunner._sync_new_kv_to_pool"
 _SYNC_RECLAIM = f"{_MANAGERS}.scheduler.Scheduler.process_batch_result"
 _RECLAIM_HOOKS = (
     f"{_MLX}.scheduler_mixin.SchedulerMlxOverlapMixin._finalize_mlx_pending_job",
@@ -32,6 +34,19 @@ _RECLAIM_HOOKS = (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _finish_pool_write(_result, self, cache, cache_start, slot_ids):
+    """Materialize both prefill and release scatters while their source rows are still owned."""
+    pool = self._attention_kv_pool
+    if pool is None or not slot_ids:
+        return
+    import mlx.core as mx
+
+    # A pending scatter can keep the entire private allocation alive via a
+    # slice. Evaluating only the private cache leaves the shared write lazy.
+    mx.eval(*pool.all_buffers())
+    self._diyrl_pool_writes = getattr(self, "_diyrl_pool_writes", 0) + 1
 
 
 def _idle(scheduler) -> bool:
@@ -51,6 +66,9 @@ def _report_plugin(_result, controller, state) -> None:
             "snapshots": mlx_snapshots.stats(
                 getattr(scheduler.req_to_token_pool, "auxiliary_state_pool", None), HookRegistry._patched
             ),
+            "pool_write_barrier": _POOL_WRITE in HookRegistry._patched and os.getenv(POOL_WRITES_ENV) == "1",
+            "pool_writes": getattr(runner, "_diyrl_pool_writes", 0),
+            "cache_bytes": mx.get_cache_memory(),
             "live_requests": len(runner._req_caches),
             "max_total_tokens": runner.pool_size, "slots": scheduler.max_running_requests,
             "active_bytes": mx.get_active_memory(), "peak_bytes": mx.get_peak_memory(),
@@ -214,6 +232,8 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    if os.getenv(POOL_WRITES_ENV) == "1":
+        HookRegistry.register(_POOL_WRITE, _finish_pool_write, HookType.AFTER)
     mlx_snapshots.register(HookRegistry, HookType)
     HookRegistry.register(_DISK_UPDATE, _reload_from_disk, HookType.AROUND)
     HookRegistry.register(

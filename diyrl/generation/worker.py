@@ -22,7 +22,7 @@ from diyrl.mac_metrics import WORKER_FIELDS, sample_host
 
 from . import PROFILE_CONTEXT_LENGTH, mlx_capacity, mlx_snapshots
 from .cache_retention import ActivatedPolicyRetention
-from .mlx_reload import BUSY, MODEL_ASSETS, PLUGIN_NAME, REJECTED
+from .mlx_reload import BUSY, MODEL_ASSETS, PLUGIN_NAME, POOL_WRITES_ENV, REJECTED
 from .protocol import CheckpointFile, Filename, Manifest, Version, file_identity, manifest_digest, validate_generation
 from .qwen35_serving import PRODUCTION_PREFILL_BLOCK, cache_options, check_model, mlx_decode_width, token_budget
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, TrajectoryScheduler
@@ -106,6 +106,7 @@ class MacSGLang:
         self, cache: CheckpointCache, python: Path, slots: int, context_length: int, timeout: float, *,
         prefix_cache: bool = False, max_total_tokens: int | None = None, trajectory_timeout: float = TRAJECTORY_TIMEOUT,
         qwen35_prefill_block: int | None = None, recurrent_slots: int | None = None,
+        finish_pool_writes: bool = False,
     ):
         self.cache = cache
         self.python = python
@@ -114,6 +115,9 @@ class MacSGLang:
         self.timeout = timeout
         if recurrent_slots is not None and (qwen35_prefill_block is None or recurrent_slots < slots * 4):
             raise ValueError("Recurrent slots require the Qwen3.5 profile and at least four slots per request")
+        if finish_pool_writes and qwen35_prefill_block is None:
+            raise ValueError("Finishing shared pool writes requires the Qwen3.5 MLX profile")
+        self.finish_pool_writes = finish_pool_writes
         self.recurrent_slots = recurrent_slots
         self.qwen35_prefill_block = qwen35_prefill_block
         self.prefix_cache = prefix_cache or qwen35_prefill_block is not None
@@ -170,6 +174,7 @@ class MacSGLang:
         budget = self.max_total_tokens or manifest.context_length * self.slots
         flags = ["--chunked-prefill-size", str(min(4096, manifest.context_length))]
         env = {**os.environ, "SGLANG_USE_MLX": "1", "SGLANG_PLUGINS": PLUGIN_NAME}
+        env[POOL_WRITES_ENV] = "1" if self.finish_pool_writes else "0"
         if self.qwen35_prefill_block is not None:
             check_model(path)
             flags, settings = cache_options("mlx", self.qwen35_prefill_block, self.slots)
@@ -223,6 +228,8 @@ class MacSGLang:
         plugin = states[0].get(PLUGIN_NAME, {}) if len(states) == 1 else {}
         if plugin.get("reload") is not True or plugin.get("reclaim") is not True or not plugin.get("pid"):
             raise RuntimeError("The native SGLang v0.5.23 process did not load the required DIYRL MLX hooks")
+        if self.finish_pool_writes and plugin.get("pool_write_barrier") is not True:
+            raise RuntimeError("The MLX scheduler did not install the requested shared KV write hook")
         if self.qwen35_prefill_block is not None and (
             plugin.get("prefill_block") != self.qwen35_prefill_block or plugin.get("decode_width") != mlx_decode_width(self.slots)
         ):
@@ -247,6 +254,8 @@ class MacSGLang:
             if budget is None or plugin.get("max_total_tokens") != budget or plugin.get("slots") != self.slots:
                 raise RuntimeError("The native MLX cache capacity differs from the requested plan")
             self.native_profile["max_total_tokens"] = budget
+            if self.finish_pool_writes:
+                self.native_profile["pool_write_barrier"] = True
             if self.capacity:
                 # Only called on startup or after a verified native drain and cache flush.
                 self.admission = mlx_capacity.Admission(self.capacity, self.slots, max_input, max_context)
@@ -505,7 +514,8 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
             "activating": worker.activation.locked(),
             **{key: worker.native_profile.get(key) if ready else None
                for key in ("qwen35_prefill_block", "decode_width", "max_input_tokens", "max_context_tokens",
-                           "max_total_tokens", "active_token_budget", "recurrent_slots", "reclaim_snapshots")},
+                           "max_total_tokens", "active_token_budget", "recurrent_slots", "reclaim_snapshots",
+                           "pool_write_barrier")},
             "version": worker.active.version if ready else None,
             "manifest_sha256": manifest_digest(worker.active) if ready else None,
             "child_pid": worker.process.pid if ready else None,
@@ -594,6 +604,8 @@ def main() -> None:
     parser.add_argument("--slots", type=int, default=2)
     parser.add_argument("--context-length", type=int, default=PROFILE_CONTEXT_LENGTH)
     parser.add_argument("--enable-prefix-cache", action="store_true")
+    parser.add_argument("--finish-pool-writes", action="store_true",
+                        help="Materialize Qwen3.5 shared MLX KV writes after prefill and request release")
     parser.add_argument("--recurrent-slots", type=int, help="Qwen3.5 MLX snapshot pool, default 4 per request")
     parser.add_argument("--qwen35-prefill-block", type=int, help="Enable the patched Qwen3.5 hybrid prefix cache at this block size")
     parser.add_argument("--max-total-tokens", type=token_budget,
@@ -614,7 +626,7 @@ def main() -> None:
         args.slots, args.context_length, args.timeout,
         prefix_cache=args.enable_prefix_cache, max_total_tokens=args.max_total_tokens,
         trajectory_timeout=args.trajectory_timeout, qwen35_prefill_block=args.qwen35_prefill_block,
-        recurrent_slots=args.recurrent_slots,
+        recurrent_slots=args.recurrent_slots, finish_pool_writes=args.finish_pool_writes,
     )
     uvicorn.run(create_app(worker, args.token_file.expanduser().read_text().strip()), host=args.host, port=args.port)
 
