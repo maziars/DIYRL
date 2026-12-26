@@ -1,5 +1,14 @@
 # DIYRL release notes
 
+## [v0.3.1](https://github.com/maziars/DIYRL/releases/tag/v0.3.1) (2026-12-26)
+
+- Add one optional SGLang Router for verified disk-sidecar workers. Tune prefix matching and the absolute and relative load thresholds independently. The local selector is still the default.
+- Release physical generation slots between agent calls with `--release-after-turn`. SMG mode enables this automatically. Mark auxiliary requests with `auxiliary=True` to keep them out of the trained timeline.
+- Separate same-policy movements from policy changes in W&B. The target-policy view also excludes lookahead on the previous policy.
+- Use fresh controller-to-engine loopback connections to avoid stale idle sockets between request bursts. Engine processes, cached model state and controller authentication are unchanged.
+
+Reuse the existing trainer image. Mount the new checkout and restart the proxy and generation controllers together between jobs. The checkpoint format and learning objective are unchanged. [Setup, measurements and rollback](docs/shared-router.md)
+
 ## [v0.3.0](https://github.com/maziars/DIYRL/releases/tag/v0.3.0) (2026-12-25)
 
 ### Mac generation during policy updates

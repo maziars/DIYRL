@@ -99,6 +99,8 @@ If you used a Mac for the smoke, let that job finish, stop its worker in the Mac
 python3 -m recipes.alfworld "$INVENTORY" --last-iteration 100 --output "$RESULTS/qwen3-full" --run
 ```
 
+For Qwen3.5-4B disk-sidecar setups, add `--hybrid-router smg` to try [shared prefix-aware routing](../docs/shared-router.md). Omit it for the existing selector. Both support one or two learner Sparks and an optional Mac. Use `--release-after-turn` with the local selector to match the shared router's lease lifetime.
+
 For Qwen3.5-4B, prepare its assets, start the Spark sidecar on each learner, and use `--model qwen3.5-4B` with the same inventory and short or full command. A generating Mac also needs the hybrid model's worker settings below. To reproduce the matched short comparison, use `two-sparks.toml` and add `--spark-generation-slots 2`. For the Studio arm, use `two-sparks-mac.toml`, keep the two slots per Spark, give the Studio two slots, and add `--rollout-mode sync`. Both arms use the default Spark-local environments. [Qualification results](../docs/qualification.md#two-sparks-with-or-without-a-studio-generator)
 
 For a smaller one-update check on one Spark, set `ONE_SPARK_INVENTORY` to your edited `one-spark.toml`. Its Qwen3.5-0.8B qualification profile uses one prompt with two samples, up to four actions, and 224 response tokens per turn.

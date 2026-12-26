@@ -1,5 +1,9 @@
 # ALFWorld measurements
 
+## v0.3.1 shared routing
+
+The [routing checks](shared-router.md#hardware-checks) cover two parallel learners, three generation workers and Studio-only lookahead. The local path is the rollback control.
+
 ## v0.3.0 trainer and resume checks
 
 The [v0.3.0 results](v0.3.0-results.md) cover all four starter placements, data-parallel and context-parallel training, optimizer restore and Studio policy changes. [Upgrade instructions](v0.3.0-upgrade.md) cover the existing trainer image and the Mac plugin.
