@@ -26,10 +26,22 @@ def private_tokens(length: int) -> int:
     return max(4096, 1 << (length - 1).bit_length())
 
 
+def validate_cap(limit: int, context: int) -> None:
+    if type(limit) is not int or limit <= 0 or limit % 512:
+        raise ValueError("The automatic KV cap must be a positive multiple of 512 positions")
+    if limit < private_tokens(context):
+        raise ValueError("The automatic KV cap cannot fit one full context and its rounded private buffer")
+
+
 @dataclass(frozen=True)
 class Capacity:
     shared: int
     private: int
+
+    def capped(self, limit: int, context: int) -> "Capacity":
+        """Limit each pool independently while preserving automatic admission."""
+        validate_cap(limit, context)
+        return Capacity(min(self.shared, limit), min(self.private, limit))
 
 
 def plan(*, available: int, metal: int, weights: int, recycle: int, context: int, slots: int,

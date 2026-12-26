@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import HTTPException
@@ -18,6 +19,26 @@ def turn(rid, length=4096):
 
 
 class CapacityTests(unittest.TestCase):
+    def test_cap_is_per_pool_and_never_increases_either_budget(self):
+        for profile, expected in (
+            (Capacity(1_124_352, 1_124_718), Capacity(655360, 655360)),
+            (Capacity(589824, 701234), Capacity(589824, 655360)),
+            (Capacity(655360, 570000), Capacity(655360, 570000)),
+        ):
+            self.assertEqual(profile.capped(655360, 66560), expected)
+        for cap in (0, -512, 65536, 66560, 131071, 655360.0, True):
+            with self.subTest(cap=cap), self.assertRaises(ValueError):
+                Capacity(1_124_352, 1_124_718).capped(cap, 66560)
+        # A 65,536-token window fits in the smaller private allocation.
+        self.assertEqual(Capacity(131072, 131072).capped(65536, 65536), Capacity(65536, 65536))
+
+    def test_cap_requires_the_automatic_hybrid_profile(self):
+        with TemporaryDirectory() as root:
+            for block, fixed in ((None, None), (512, 655360)):
+                with self.assertRaisesRegex(ValueError, "automatic KV cap requires"):
+                    MacSGLang(CheckpointCache(Path(root)), Path("python"), 32, 66560, 1200,
+                              qwen35_prefill_block=block, max_total_tokens=fixed, auto_kv_token_cap=655360)
+
     def test_memory_accounts_for_hardware_reload_and_per_request_buffers(self):
         params = {"available": 206*GIB, "metal": 240*GIB, "weights": 9*GIB, "recycle": 4*GIB, "context": 262144, "slots": 32}
         large = plan(**params)
@@ -35,6 +56,38 @@ class CapacityTests(unittest.TestCase):
 
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_capped_worker_launch_readback_and_private_admission(self):
+        from diyrl.generation.mlx_reload import POOL_WRITES_ENV
+
+        with TemporaryDirectory() as root:
+            worker = MacSGLang(CheckpointCache(Path(root)), Path("python"), 64, 66560, 1200,
+                               qwen35_prefill_block=512, finish_pool_writes=True, auto_kv_token_cap=655360)
+            self.addAsyncCleanup(worker.http.aclose)
+            manifest = SimpleNamespace(version="v1", context_length=66560)
+            (Path(root) / manifest.version).mkdir()
+            # Stop before spawning anything. Capture only the calculated server settings.
+            launch = AsyncMock(side_effect=OSError("stop before launch"))
+            with (patch("diyrl.generation.worker.check_model"),
+                  patch("diyrl.generation.mlx_capacity.profile", return_value=Capacity(1124352,1124718)),
+                  patch("asyncio.create_subprocess_exec", launch)):
+                with self.assertRaisesRegex(OSError, "stop before launch"):
+                    await worker._start(manifest)
+            flags = launch.call_args.args
+            self.assertEqual(flags[flags.index("--max-total-tokens") + 1], "655360")
+            self.assertEqual(launch.call_args.kwargs["env"][POOL_WRITES_ENV], "1")
+            self.assertEqual(worker.capacity, Capacity(655360, 655360))
+            status = dict(pid=2, reload=True, reclaim=True, max_input_tokens=66558, max_context_tokens=66559,
+                          prefill_block=512, decode_width=64, pool_write_barrier=True, slots=64,
+                          snapshots=dict(installed=True, enabled=True, capacity=256), max_total_tokens=655360)
+            with patch.object(worker.http, "get", AsyncMock(return_value=httpx.Response(
+                200, request=httpx.Request("GET", "http://native.test"),
+                json={"internal_states": [{"diyrl_mlx": status}]},
+            ))):
+                self.assertEqual(await worker._plugin_pid(), 2)
+            self.assertEqual(worker.admission.capacity.private, 655360)
+            self.assertEqual(worker.native_profile["active_token_budget"], 655360)
+            self.assertTrue(worker.native_profile["pool_write_barrier"])
+
     async def test_real_lengths_control_admission_and_waiter_cancellation(self):
         gate = Admission(Capacity(8192, 8192), 4, 8185, 8190)
         entered = []
