@@ -94,6 +94,17 @@ class GenerationWandBTest(unittest.TestCase):
         self.assertEqual(row[f"{prefix}/worker/spark-a/slots"], 16)
         self.assertEqual(row[f"{prefix}/worker/spark-a/routing_slots"], 4)
 
+    def test_router_status_keeps_routing_counts_out_of_private_fields(self):
+        for phase in ("cohort_drain", "spark_drain", "mac_pool_drain"):
+            payload = {"router": {"actor": 24, "capacity_waits": 3, "admission_seconds": 2.5, "private": 9}}
+            fields = payload if phase == "cohort_drain" else {"result": payload}
+            metrics = phase_metrics({"phase": phase, "rollout_id": 12, **fields})
+            prefix = f"generation/phase/{phase}/router"
+            self.assertEqual(metrics[f"{prefix}/actor"], 24)
+            self.assertEqual(metrics[f"{prefix}/capacity_waits"], 3)
+            self.assertEqual(metrics[f"{prefix}/admission_seconds"], 2.5)
+            self.assertNotIn(f"{prefix}/private", metrics)
+
     def test_drain_reports_only_numeric_lease_metrics_for_both_schedules(self):
         cleanup = {"retries": 2, "recovered": 1, "unresolved": 0, "pending": 0,
                    "peak_pending": 3, "loop_lag_max_seconds": 5.2}

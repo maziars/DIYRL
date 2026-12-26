@@ -55,6 +55,21 @@ class HybridTrajectoryTest(unittest.TestCase):
             collect(args, 102, None)
         run.define_metric.assert_called_once_with("hybrid/*", step_metric="rollout/step")
 
+    def test_moves_exclude_policy_changes_and_weight_hits_by_prompt_tokens(self):
+        episode = sample()
+        _attach_provenance([episode], TARGET_BATCH, native_turns())
+        turns = episode.metadata["diyrl_generation_turns"]
+        turns.extend([{**turns[-1], "worker_id": "spark-b", "turn_id": "second"},
+                      {**turns[-1], "worker_id": "spark-b", "turn_id": "third"},
+                      {**turns[-1], "worker_id": "spark-b", "turn_id": "fourth",
+                       "prompt_tokens": 12, "cached_tokens": 10}])
+        metrics = _rollout_metrics([[episode]])
+        self.assertEqual(metrics["hybrid/routing/policy_change/calls"], 1)
+        self.assertEqual(metrics["hybrid/routing/moved/calls"], 1)
+        self.assertEqual(metrics["hybrid/routing/same_worker/fresh_tokens"], 4)
+        self.assertEqual(metrics["hybrid/routing/same_worker/hit_rate"], .75)
+        self.assertAlmostEqual(metrics["hybrid/routing/same_policy_move_rate"], 1 / 3)
+
     def test_exact_handoff_provenance_uses_response_offsets(self):
         episode = sample()
         _attach_provenance([episode], TARGET_BATCH, native_turns())

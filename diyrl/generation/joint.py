@@ -79,7 +79,8 @@ class JointPhaseSwap:
     def release(self, rollout_id, record):
         started = monotonic()
         drained = self._drain_cohort()
-        record("cohort_drain", started, rollout_id, lease_cleanup=drained.get("lease_cleanup", {}))
+        record("cohort_drain", started, rollout_id, lease_cleanup=drained.get("lease_cleanup", {}),
+               **({"router": drained["router"]} if "router" in drained else {}))
         self._yield_sparks(rollout_id, record)
 
     def enter_training(self, actor, rollout_id, record):
