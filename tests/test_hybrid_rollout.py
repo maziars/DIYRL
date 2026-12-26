@@ -69,6 +69,12 @@ class HybridTrajectoryTest(unittest.TestCase):
         self.assertEqual(metrics["hybrid/routing/same_worker/fresh_tokens"], 4)
         self.assertEqual(metrics["hybrid/routing/same_worker/hit_rate"], .75)
         self.assertAlmostEqual(metrics["hybrid/routing/same_policy_move_rate"], 1 / 3)
+        turns.insert(0, {**turns[0], "turn_id": "prefetch"})
+        metrics = _rollout_metrics([[episode]])
+        self.assertAlmostEqual(metrics["hybrid/routing/same_policy_move_rate"], 1 / 4)
+        self.assertAlmostEqual(metrics["hybrid/routing/target/same_policy_move_rate"], 1 / 3)
+        self.assertEqual(metrics["hybrid/routing/target/same_worker/fresh_tokens"], 4)
+        self.assertEqual(_rollout_metrics([])["hybrid/routing/moved/calls"], 0)
 
     def test_exact_handoff_provenance_uses_response_offsets(self):
         episode = sample()

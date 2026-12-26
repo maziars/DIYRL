@@ -221,11 +221,22 @@ def convert(args, samples):
     return data
 
 
+def _record_route(counts, turn):
+    counts["calls"] += 1
+    prompt, cached = turn["prompt_tokens"], turn["cached_tokens"]
+    if type(prompt) is int and type(cached) is int:
+        counts["prompt_tokens"] += prompt
+        counts["cached_tokens"] += cached
+        counts["fresh_tokens"] += prompt - cached
+
+
 def _rollout_metrics(groups) -> dict[str, int | float]:
     episodes = Counter({"mac": 0, "cuda": 0, "mixed": 0})
     worker_counts: dict[str, Counter] = defaultdict(Counter)
     environment_stats: dict[str, list[dict]] = defaultdict(list)
-    routing = defaultdict(Counter)
+    routing = {name: Counter(calls=0) for name in (
+        "first", "policy_change", "same_worker", "moved", "target/same_worker", "target/moved",
+    )}
     mixed_groups = 0
     for group in groups:
         group_backends = set()
@@ -244,6 +255,11 @@ def _rollout_metrics(groups) -> dict[str, int | float]:
             for worker, _turn_id in {(turn["worker_id"], turn["turn_id"]) for turn in turns}:
                 worker_counts[worker]["turns"] += 1
             previous = None
+            target = meta.get(TARGET)
+            target_version = None
+            if target:
+                target = RolloutTarget.model_validate(target)
+                target_version = f"{target.run}-{target.rollout_id:06d}"
             for turn in turns:
                 if previous is None:
                     route = "first"
@@ -254,15 +270,14 @@ def _rollout_metrics(groups) -> dict[str, int | float]:
                 else:
                     route = "moved"
                 previous = turn
-                routing[route]["calls"] += 1
+                _record_route(routing[route], turn)
+                if turn["version"] == target_version and route in ("same_worker", "moved"):
+                    _record_route(routing[f"target/{route}"], turn)
                 counts = worker_counts[turn["worker_id"]]
                 counts["sampled_tokens"] += turn["sampled_tokens"]
                 if type(turn["prompt_tokens"]) is int and type(turn["cached_tokens"]) is int:
                     counts["prompt_tokens_with_cache_stats"] += turn["prompt_tokens"]
                     counts["cached_prompt_tokens"] += turn["cached_tokens"]
-                    routing[route]["prompt_tokens"] += turn["prompt_tokens"]
-                    routing[route]["cached_tokens"] += turn["cached_tokens"]
-                    routing[route]["fresh_tokens"] += turn["prompt_tokens"] - turn["cached_tokens"]
         mixed_groups += group_backends == BACKENDS
     metrics = {
         "hybrid/episodes/mac_only": episodes["mac"], "hybrid/episodes/dgx_only": episodes["cuda"],
@@ -276,9 +291,11 @@ def _rollout_metrics(groups) -> dict[str, int | float]:
         if counts["prompt_tokens"]:
             counts["hit_rate"] = counts["cached_tokens"] / counts["prompt_tokens"]
         metrics.update({f"hybrid/routing/{route}/{key}": value for key, value in counts.items()})
-    transitions = routing["moved"]["calls"] + routing["same_worker"]["calls"]
-    if transitions:
-        metrics["hybrid/routing/same_policy_move_rate"] = routing["moved"]["calls"] / transitions
+    for scope in ("", "target/"):
+        moved = routing[scope + "moved"]["calls"]
+        transitions = moved + routing[scope + "same_worker"]["calls"]
+        if transitions:
+            metrics[f"hybrid/routing/{scope}same_policy_move_rate"] = moved / transitions
     for placement, receipts in environment_stats.items():
         prefix = f"hybrid/environment/{placement}"
         metrics[f"{prefix}/episodes"] = len(receipts)
