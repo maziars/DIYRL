@@ -10,6 +10,7 @@ import sys
 import tomllib
 from urllib.parse import urlsplit
 
+from diyrl.generation import router_options
 from diyrl.long_context import options
 from diyrl.prepare_assets import MODELS, RECEIPT, tree_digest
 from diyrl.profiles import PROFILES, QWEN3, QWEN35_4B
@@ -102,6 +103,10 @@ def command(args, inventory):
     if args.pg_contract:
         cmd.extend(["--pg-contract", args.pg_contract])
     disk = slots > 0 and adapters[0] == "disk-sidecar"
+    router_options.resolve_options(args, disk_sidecar=disk, hybrid=bool(slots))
+    cmd.extend(router_options.proxy_arguments(args))
+    if args.hybrid_router == "local" and args.router_port != router_options.DEFAULT_PORT:
+        cmd.extend(["--router-port", str(args.router_port)])
     if disk:
         workers = inventory.get("spark_disk_workers")
         if not isinstance(workers, dict) or len(workers) != nodes:
@@ -158,6 +163,8 @@ def main(argv=None):
     parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--offload-timeline-reads", action="store_true", help="Render explicit non-draining timelines off the proxy loop")
     parser.add_argument("--entropy-coef", type=float, help="Override the recipe entropy regularizer")
+    parser.add_argument("--router-port", type=int, default=router_options.DEFAULT_PORT)
+    router_options.add_options(parser)
     options.online_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print-command", action="store_true", help="Print the shell-quoted trainer command (default)")

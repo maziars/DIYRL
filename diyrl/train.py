@@ -23,6 +23,7 @@ import uuid
 
 from diyrl.profiles import PROFILES, QWEN35, QWEN35_4B, slime_model_arguments
 from diyrl.long_context import options
+from diyrl.generation import router_options
 from diyrl.generation.config import SPARK_PHASE_TIMEOUT
 from diyrl.generation.pipeline import CHECKPOINT_CADENCES
 
@@ -87,7 +88,8 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--node-ip", type=ipaddress.IPv4Address, required=True, help="Ray head address")
     parser.add_argument("--dashboard-url", default="http://127.0.0.1:8265")
     parser.add_argument("--proxy-port", type=int, default=18080)
-    parser.add_argument("--router-port", type=int, default=30000)
+    parser.add_argument("--router-port", type=int, default=router_options.DEFAULT_PORT)
+    router_options.add_options(parser)
     parser.add_argument("--context-parallel-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--offload-timeline-reads", action="store_true", help="Render explicit non-draining timelines off the proxy loop")
     options.online_options(parser)
@@ -195,6 +197,8 @@ def arguments() -> argparse.Namespace:
             parser.error("The current Spark sidecar supports at most 32 slots per Spark")
     elif args.spark_disk_workers is not None:
         parser.error("--spark-disk-workers requires the disk-sidecar adapter")
+    router_options.validate_options(parser, args, disk_sidecar=args.spark_adapter == "disk-sidecar",
+                                    hybrid=bool(args.spark_generation_slots))
     if args.expected_initial_policy and (
         not (args.generation_worker or args.spark_generation_slots) or not args.expected_initial_policy.is_dir()
     ):
@@ -507,7 +511,7 @@ def generation_request_timeout(studio_timeout: float, requested_floor: float | N
 def proxy_command(args: argparse.Namespace) -> list[str]:
     if args.spark_generation_slots:
         command = [
-            "-m", "diyrl.generation.hybrid_pool",
+            "-m", "diyrl.generation.hybrid_pool", *router_options.proxy_arguments(args),
             "--token-file", str(args.generation_token_file),
             "--request-timeout", str(args.generation_request_timeout),
             "--admission-timeout", str(args.generation_activation_timeout),
