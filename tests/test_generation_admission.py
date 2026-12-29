@@ -91,6 +91,7 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
                                      max_context_tokens=12, manifest_sha256="b"*64, child_pid=10+i, scheduler_pid=20+i)
         return dict(version=policy, manifest_sha256="b"*64, proxy_epoch=self.pool.publications.epoch,
                     previous_id=current and current["publication_id"], expires_at=time()+30,
+                    smg_mac_addresses=self.router.mac_addresses if self.router else 0,
                     use_sparks=sparks, workers=workers)
 
     async def commit(self, plan):

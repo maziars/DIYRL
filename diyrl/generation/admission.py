@@ -77,6 +77,7 @@ class Publication(Cohort):
     proxy_epoch: str = Field(pattern=r"^[0-9a-f]{32}$")
     previous_id: str | None = Field(pattern=r"^[0-9a-f]{64}$")
     use_sparks: StrictBool
+    smg_mac_addresses: int = Field(ge=0, le=4, strict=True)
     workers: dict[WorkerID, VerifiedWorker]
     expires_at: float = Field(gt=0, allow_inf_nan=False)
 
@@ -140,6 +141,9 @@ class PublicationGate:
         return None
 
     def _validate(self, pool, plan):
+        addresses = pool.shared_router.mac_addresses if pool.shared_router else 0
+        if plan.smg_mac_addresses != addresses:
+            raise HTTPException(409, "Unexpected generation router layout")
         expected = {name for name, url in pool.disk_origins.items() if plan.use_sparks or url == pool.mac_origin}
         if set(plan.workers) != expected:
             missing = sorted(expected - plan.workers.keys())

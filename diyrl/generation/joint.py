@@ -16,7 +16,7 @@ from .publish import publish, remaining, verified_mac_status, worker_client
 
 class JointPhaseSwap:
     def __init__(self, spark_pool, routing, mac_id, mac_origin, mac_slots, spark_slots, *, verify_serving_profile,
-                 joint_admission=False):
+                 joint_admission=False, smg_mac_addresses=None):
         if not 1 <= len(spark_pool.origins) <= 2 or mac_id in spark_pool.origins:
             raise ValueError("Expected one or two distinct Spark workers")
         if bool(mac_origin) != bool(mac_id) or bool(mac_origin) != (mac_slots > 0):
@@ -34,7 +34,7 @@ class JointPhaseSwap:
         self.admitted_backends = set()
         self.joint_admission = joint_admission
         self.proxy_epoch = None
-        self.with_smg = False
+        self.smg_mac_addresses = smg_mac_addresses
         self.mac_epoch = None
         self.publication_id = None
 
@@ -46,7 +46,8 @@ class JointPhaseSwap:
         return cls(SparkDiskPool.from_env(), routing, os.environ.get("DIYRL_MAC_WORKER_ID"),
                    os.environ.get("DIYRL_GENERATION_WORKER"), int(os.environ.get("DIYRL_MAC_GENERATION_SLOTS", "0")),
                    int(os.environ["DIYRL_SPARK_GENERATION_SLOTS"]), verify_serving_profile=verify_serving_profile,
-                   joint_admission=os.environ.get("DIYRL_GENERATION_ADMISSION", "immediate") == "joint")
+                   joint_admission=os.environ.get("DIYRL_GENERATION_ADMISSION", "immediate") == "joint",
+                   smg_mac_addresses=int(os.environ.get("DIYRL_SMG_MAC_ADDRESSES", "0")))
 
     def require_idle(self, rollout_id, record):
         started = monotonic()
@@ -61,8 +62,14 @@ class JointPhaseSwap:
                     **self.sparks.origins, self.mac_id: self.mac_origin}
                     or state.get("routing_slots") != {"cuda": self.spark_slots, "mac": self.mac_slots}):
                 raise RuntimeError("Joint admission requires a fresh proxy with the planned workers and slots")
+            router = state.get("router")
+            addresses = router["mac_addresses"] if router else 0
+            if self.smg_mac_addresses is not None and self.smg_mac_addresses != addresses:
+                raise RuntimeError("Trainer and proxy disagree on the SMG address count")
+            if router and (not router["running"] or router["registry_failed"] or router["members"]):
+                raise RuntimeError("Joint admission requires a healthy empty router")
             self.proxy_epoch = state["proxy_epoch"]
-            self.with_smg = "router" in state
+            self.smg_mac_addresses = addresses
         workers = self.sparks.require_idle()
         widths = {worker.get("slots") for worker in workers.values()}
         if len(widths) != 1 or None in widths or min(widths) < self.spark_slots:
@@ -235,7 +242,7 @@ class JointPhaseSwap:
                     members = state.get("workers", {})
                     router = state.get("router")
                     if (state.get("proxy_epoch") != self.proxy_epoch or set(members) != set(plan.workers)
-                            or self.with_smg != (router is not None)):
+                            or bool(self.smg_mac_addresses) != (router is not None)):
                         raise
                     if router is not None and (router.get("running") is not True
                                                or router.get("registry_failed") is not False
@@ -248,7 +255,8 @@ class JointPhaseSwap:
                             raise
             if (result.get("publication_id") != key or result.get("version") != plan.version
                     or result.get("manifest_sha256") != plan.manifest_sha256
-                    or result.get("workers") != sorted(plan.workers)):
+                    or result.get("workers") != sorted(plan.workers)
+                    or result.get("endpoints") != len(plan.workers) - 1 + max(1, plan.smg_mac_addresses)):
                 raise RuntimeError("The proxy failed to confirm the exact physical generation plan")
             return result
         except BaseException as original:
@@ -267,7 +275,8 @@ class JointPhaseSwap:
             "manifest_sha256", "child_pid", "scheduler_pid")}} for name, worker in workers.items()}
         plan = Publication(version=version, manifest_sha256=digest, workers=evidence,
                            proxy_epoch=self.proxy_epoch, previous_id=self.publication_id,
-                           use_sparks=use_sparks, expires_at=time()+remaining(deadline))
+                           use_sparks=use_sparks, smg_mac_addresses=self.smg_mac_addresses,
+                           expires_at=time()+remaining(deadline))
         started = monotonic()
         result = self._commit(plan, deadline)
         holds = {name: max(0., result["opened_at"] - ready) for name, ready in ready_at.items()}

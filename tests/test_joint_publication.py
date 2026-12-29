@@ -219,3 +219,10 @@ class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.05)
         self.assertFalse(self.sent or self.pool.workers or self.sparks.target)
         self.sparks.confirm_activation.assert_not_called()
+
+    async def test_expected_router_layout_checked_before_eviction(self):
+        await self.setup_phase()
+        self.driver.smg_mac_addresses = 4
+        with self.assertRaisesRegex(RuntimeError, "address count"):
+            await asyncio.to_thread(self.driver.require_idle, 1, self.record)
+        self.actor.phaseswap_evict.assert_not_called()

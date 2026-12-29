@@ -118,7 +118,9 @@ class RouterOptionsTests(unittest.TestCase):
                 proxy = proxy_command(joint)
                 self.assertEqual(proxy[proxy.index("--generation-admission")+1], "joint")
                 joint.mac_generation_slots, joint.mac_worker_id = 16, "test-studio"
-                self.assertEqual(worker_environment(joint)["DIYRL_GENERATION_ADMISSION"], "joint")
+                env = worker_environment(joint)
+                self.assertEqual(env["DIYRL_GENERATION_ADMISSION"], "joint")
+                self.assertEqual(env["DIYRL_SMG_MAC_ADDRESSES"], "1" if selector == "smg" else "0")
         for flags in (["--rollout-mode", "sync"], ["--generation", "mac"], ["--generation", "spark"]):
             with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.render(*flags, "--generation-admission", "joint")

@@ -466,6 +466,7 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
         environment.update(
             DIYRL_SPARK_DISK_WORKERS=json.dumps(args.spark_disk_workers, sort_keys=True),
             DIYRL_GENERATION_ADMISSION=args.generation_admission,
+            DIYRL_SMG_MAC_ADDRESSES=str(args.smg_mac_addresses if args.hybrid_router == "smg" else 0),
             DIYRL_MAC_WORKER_ID=args.mac_worker_id if args.generation_worker else "",
         )
     if args.resume_prompt_sha256:
