@@ -15,6 +15,13 @@ from .pipeline import checkpoint_due
 from .protocol import Manifest, checkpoint_manifest, manifest_digest
 
 
+def remaining(deadline: float) -> float:
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise TimeoutError("Generation activation exceeded its deadline")
+    return seconds
+
+
 def worker_client(origin: str, token_file: Path) -> httpx.Client:
     token = token_file.read_text().strip()
     if not token:
@@ -32,8 +39,9 @@ def _matches(status: dict, version: str, identity: str) -> bool:
     )
 
 
-def verified_mac_status(client, receipt, serving_check):
-    status = client.get("/status").raise_for_status().json()
+def verified_mac_status(client, receipt, serving_check, *, deadline=None):
+    options = {"timeout": min(5., remaining(deadline))} if deadline else {}
+    status = client.get("/status", **options).raise_for_status().json()
     identity = ("version", "manifest_sha256", "child_pid", "scheduler_pid")
     if (not status.get("worker_id") or status.get("weight_reload") != "in_place" or status.get("reload_failed")
             or any(not receipt.get(k) or status.get(k) != receipt[k] for k in identity)):
@@ -47,7 +55,7 @@ def publish(
     client: httpx.Client, path: Path, version: str, context_length: int, *,
     activation_timeout: float | None = None,
     before_activate: Callable[[], None] | None = None,
-    manifest: Manifest | None = None,
+    manifest: Manifest | None = None, deadline: float | None = None, expected_epoch: str | None = None,
 ) -> dict:
     started = monotonic()
     if manifest is None:
@@ -57,16 +65,23 @@ def publish(
     identity = manifest_digest(manifest)
     hashed = monotonic()
     endpoint = f"/policies/{version}"
+
+    def options(limit=None):
+        if deadline is not None:
+            left = remaining(deadline)
+            limit = min(limit, left) if limit else left
+        return {} if limit is None else {"timeout": httpx.Timeout(limit, connect=min(5., limit))}
+
     sent = 0
     for attempt in range(2):
         try:
-            missing = client.put(endpoint, json=manifest.model_dump()).raise_for_status().json()["missing"]
+            missing = client.put(endpoint, json=manifest.model_dump(), **options()).raise_for_status().json()["missing"]
             for name in missing:
                 size = manifest.files[name].size
                 with (path / name).open("rb") as stream:
                     client.put(f"{endpoint}/files/{name}", content=stream, headers={
                         "Content-Length": str(size),
-                    }).raise_for_status()
+                    }, **options()).raise_for_status()
                 sent += size
         except httpx.TransportError:
             if attempt:
@@ -77,14 +92,14 @@ def publish(
     if before_activate is not None:
         before_activate()
     activating = monotonic()
-    options = {} if activation_timeout is None else {"timeout": httpx.Timeout(activation_timeout, connect=5)}
+    condition = {"headers": {"X-DIYRL-Activation-Epoch": expected_epoch}} if expected_epoch else {}
     for attempt in range(2):
         try:
-            activation = client.post(f"{endpoint}/activate", **options).raise_for_status().json()
+            activation = client.post(f"{endpoint}/activate", **condition, **options(activation_timeout)).raise_for_status().json()
         except httpx.TransportError:
             activation = {}
             with suppress(httpx.TransportError):
-                activation = client.get("/status", timeout=5).raise_for_status().json()
+                activation = client.get("/status", **options(5)).raise_for_status().json()
             if not _matches(activation, version, identity) and not attempt:
                 continue
         if not _matches(activation, version, identity):

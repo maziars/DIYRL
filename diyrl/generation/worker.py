@@ -134,6 +134,7 @@ class MacSGLang:
         self.reload_failed = False
         self.url = ""
         self.activation = asyncio.Lock()
+        self.activation_epoch = uuid4().hex
         self.trajectories = TrajectoryScheduler(slots, timeout=trajectory_timeout)
         self.in_flight = 0
         self.idle = asyncio.Event()
@@ -298,9 +299,9 @@ class MacSGLang:
             raise RuntimeError("The native scheduler changed during policy refresh")
         await self._probe(manifest, timeout=self.timeout)
 
-    async def activate(self, manifest: Manifest) -> dict:
+    async def activate(self, manifest: Manifest, *, expected_epoch: str | None = None) -> dict:
         # A disconnected publisher may retry. Keep ownership of the cutover until it settles.
-        task = asyncio.create_task(self._activate(manifest))
+        task = asyncio.create_task(self._activate(manifest, expected_epoch))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -314,7 +315,7 @@ class MacSGLang:
                     task.exception()
             raise
 
-    async def _activate(self, manifest: Manifest) -> dict:
+    async def _activate(self, manifest: Manifest, expected_epoch: str | None) -> dict:
         async with self.activation:
             if self.reload_failed or (self.active is not None and not self.ready):
                 raise HTTPException(503, "The native worker needs recovery after a failed policy update or process exit")
@@ -322,9 +323,13 @@ class MacSGLang:
                 self.cache.retention.activated(manifest.version)
                 return {
                     "version": manifest.version, "manifest_sha256": manifest_digest(manifest),
-                    "child_pid": self.process.pid, "reused": True,
+                    "child_pid": self.process.pid, "reused": True, "activation_epoch": self.activation_epoch,
                     "scheduler_pid": self.scheduler_pid, "load_mode": "unchanged",
                 }
+            # Compare inside the activation lock. An RPC that outlives its
+            # publisher may not replace a later run's resident weights.
+            if expected_epoch is not None and expected_epoch != self.activation_epoch:
+                raise HTTPException(409, "The resident generation policy changed before activation")
             previous = self.active
             run, iteration = manifest.version.split("-")
             if previous and previous.version != manifest.version:
@@ -371,9 +376,11 @@ class MacSGLang:
                 raise HTTPException(503, "SGLang could not activate the requested policy") from exc
             self.trajectories.policy_activated()
             self.active = manifest
+            self.activation_epoch = uuid4().hex
             self.cache.retention.activated(manifest.version)
             return {
                 "version": manifest.version, "child_pid": self.process.pid, "reused": False,
+                "activation_epoch": self.activation_epoch,
                 "scheduler_pid": self.scheduler_pid, "load_mode": "initial" if previous is None else "in_place",
                 "manifest_sha256": manifest_digest(manifest),
                 "verify_seconds": verified - start, "drain_seconds": drained - verified,
@@ -494,7 +501,8 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
     async def status() -> dict:
         ready = worker.ready and not worker.activation.locked()
         return {
-            "worker_id": socket.gethostname(),
+            "worker_id": socket.gethostname(), "activation_epoch": worker.activation_epoch,
+            "activating": worker.activation.locked(),
             **{key: worker.native_profile.get(key) if ready else None
                for key in ("qwen35_prefill_block", "decode_width", "max_input_tokens", "max_context_tokens",
                            "max_total_tokens", "active_token_budget", "recurrent_slots", "reclaim_snapshots")},
@@ -534,9 +542,10 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
             await worker.cache.upload(version, name, request)
 
     @app.post("/policies/{version}/activate")
-    async def activate(version: Version) -> dict:
+    async def activate(version: Version, expected_epoch: str | None = Header(
+            default=None, alias="X-DIYRL-Activation-Epoch")) -> dict:
         with worker.cache.retention.in_use(version):
-            return await worker.activate(worker.cache.manifest(version))
+            return await worker.activate(worker.cache.manifest(version), expected_epoch=expected_epoch)
 
     @app.post("/policies/{version}/generate")
     async def generate(version: Version, body: dict) -> dict:

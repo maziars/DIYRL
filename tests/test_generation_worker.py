@@ -65,6 +65,28 @@ class GenerationWorkerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await http.put(endpoint, json=different)).status_code, 409)
             self.assertFalse(list((self.cache.root / FIRST).glob(".upload-*")))
 
+    async def test_stale_cross_run_activation_is_rejected_under_worker_lock(self):
+        old, next_run = self._cached(FIRST), self._cached("b"*32 + "-000001")
+        self.worker.active = old
+        self.worker.process = SimpleNamespace(returncode=None, pid=10)
+        self.worker.scheduler_pid = 11
+        app = create_app(self.worker, "test-token")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://worker",
+                                     headers={"Authorization": "Bearer test-token"}) as http:
+            epoch = (await http.get("/status")).json()["activation_epoch"]
+            guard = {"X-DIYRL-Activation-Epoch": epoch}
+            path = f"/policies/{next_run.version}/activate"
+            with patch.object(self.worker, "_reload") as reload:
+                result = (await http.post(path, headers=guard)).raise_for_status().json()
+                self.assertNotEqual(result["activation_epoch"], epoch)
+                same = (await http.post(path, headers=guard)).raise_for_status().json()
+                self.assertTrue(same["reused"])
+                self.assertEqual(result["activation_epoch"], same["activation_epoch"])
+                late = await http.post(f"/policies/{FIRST}/activate", headers=guard)
+                self.assertEqual(late.status_code, 409)
+                self.assertEqual(self.worker.active, next_run)
+                reload.assert_awaited_once()
+
     async def test_drain_and_cancelled_activation_still_finish_cutover(self):
         old, new = self._cached(FIRST), self._cached(SECOND)
         self.worker.active = old
