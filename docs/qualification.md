@@ -1,5 +1,9 @@
 # ALFWorld measurements
 
+## v0.3.2 joint admission
+
+[Two-Spark and Studio qualification](joint-admission.md#release-qualification-on-two-sparks-and-one-studio) covers asynchronous training and resume, full optimizer moment checks and a policy handoff with eight open sessions.
+
 ## v0.3.1 shared routing
 
 The [routing checks](shared-router.md#hardware-checks) cover two parallel learners, three generation workers and Studio-only lookahead. The local path is the rollback control.

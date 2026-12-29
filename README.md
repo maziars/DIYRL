@@ -4,7 +4,7 @@ Train agentic LLMs in ALFWorld on one or two NVIDIA DGX Sparks, optionally with 
 
 ## What's new
 
-**Next release candidate.** [Joint generation admission](docs/joint-admission.md) lets the Sparks and Mac load a new policy in parallel and start taking its requests together. Tune the Mac's share of routing decisions and its shared and private KV memory budgets independently. All three changes are opt-in.
+**[v0.3.2](https://github.com/maziars/DIYRL/releases/tag/v0.3.2)** adds [joint generation admission](docs/joint-admission.md). The Sparks and Mac load a new policy in parallel and can start taking its requests together. Tune the Mac's share of routing decisions and its shared and private KV memory budgets independently. All three changes are opt-in.
 
 **[v0.3.1](https://github.com/maziars/DIYRL/releases/tag/v0.3.1)** adds an optional [shared SGLang Router](docs/shared-router.md) for Qwen3.5 disk-sidecar runs. Use `--hybrid-router smg` to favor a worker that has already seen a prompt prefix. The router shares traffic across the available machines and releases generation slots between agent calls. You can tune when load takes priority over cache reuse. The original local selector remains the default.
 
@@ -34,10 +34,10 @@ A single Spark can run the full recipe on its own. To match the network setup we
 
 ## First run
 
-Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. You can reuse a working v0.2.0 or v0.3.0 image with the v0.3.1 checkout mounted. The v0.2.0 trainer took **41 min 07 s** to build and load on a Spark with an empty BuildKit cache. Docker reported **26.7 GiB** for the image. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
+Build the Linux ARM64 trainer once on a Spark from a Git clone. The build fetches its CUDA base and source dependencies from public origins. You can reuse a working v0.2.0 or v0.3.0 image with the v0.3.2 checkout mounted. The v0.2.0 trainer took **41 min 07 s** to build and load on a Spark with an empty BuildKit cache. Docker reported **26.7 GiB** for the image. For two learners, copy this exact image to the second Spark before starting Ray. [Build and verify the trainer](release/runtime/README.md#build-on-a-spark)
 
 ```bash
-git clone --branch v0.3.1 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
+git clone --branch v0.3.2 --recurse-submodules --shallow-submodules https://github.com/maziars/DIYRL.git DIYRL
 cd DIYRL
 export BUILDX_BUILDER=diyrl-build
 docker buildx inspect "$BUILDX_BUILDER" >/dev/null 2>&1 || docker buildx create --name "$BUILDX_BUILDER" --driver docker-container

@@ -1,6 +1,6 @@
 # Opening an asynchronous generation pool together
 
-**Release candidate.** Joint admission is opt-in for asynchronous training with a Mac generator and one or two Spark disk sidecars. Existing commands still admit workers as they become ready. Both modes load weights in parallel. This feature does not change the model, loss, rollout groups, optimizer, checkpoint format or evaluation schedule.
+**Available in v0.3.2.** Joint admission is opt-in for asynchronous training with a Mac generator and one or two Spark disk sidecars. Existing commands still admit workers as they become ready. Both modes load weights in parallel. This feature does not change the model, loss, rollout groups, optimizer, checkpoint format or evaluation schedule.
 
 On a long multi-turn rollout, a request can become bound to a busy Spark while the Mac is still draining. A later turn may continue using that Spark because it now has a warm prefix. With joint admission, the first selection on the new policy sees the entire planned pool. The Mac still generates on the previous policy while the Sparks train and stage weights. Transfers, probes and the wait for the last required worker can overlap.
 
@@ -81,6 +81,20 @@ A downstream prototype used two Sparks and one Studio. An actor-only replay of 6
 | New-policy returns that changed worker | 35 / 692 | 1 / 692 |
 | Batch wall time | 1,181.65 s | 1,010.45 s |
 
-Waiting 31.3 seconds for all workers reduced batch wall time by 171.2 seconds in that pair. The replay simulated learner delay, excluded browsers and helpers, and two calls used different policy versions between arms. This is a prototype measurement. The general implementation still needs hardware qualification through training, publication, checkpoint and resume before a default change.
+Waiting 31.3 seconds for all workers reduced batch wall time by 171.2 seconds in that pair. The replay simulated learner delay, excluded browsers and helpers, and two calls used different policy versions between arms. This measures the prototype on one fixed workload. The release keeps the existing default while other workloads are evaluated.
+
+### Release qualification on two Sparks and one Studio
+
+The release code completed two asynchronous Qwen3.5-4B ALFWorld updates, saved the distributed optimizer, and resumed in a fresh job for update 3. Each update used four prompts with four attempts, up to eight actions and 256 generated tokens per call. Both Sparks trained with DP=2 and CP=1. The Studio used 64 physical slots, four routing addresses, the explicit KV budgets above and completed shared writes. Each Spark had 16 slots and parked its serving engine during training. The run used the local ALFWorld environments, a fixed loss divisor of 102,400, zero KL and entropy coefficients, and zero-gradient skipping.
+
+| Check | Result |
+|---|---|
+| Routing | 242 actor calls before restart and 123 after, zero router errors or stale decisions. All three engines served traffic. |
+| Completed lookahead | The Studio finished collecting update 2 during training. Only the Studio opened for the next phase. No Spark was started for that publication. |
+| Restore | Both ranks verified iteration 2. The re-export matched all 426 model tensors by name, type, shape and SHA-256. The prompt cursor advanced from group 8 / sample 32 to group 12 / sample 48. |
+| Optimizer | Update 2 had gradient norm 0.00967. Update 3 had zero gradient. Both saved Adam moments matched the corresponding decay of the prior buffers bit for bit across 4,205,751,296 real parameters per moment. The comparison excluded 48 alignment gaps of 32 values each and retained all 48 real 32-element parameters. |
+| Open-session handoff | Eight sessions stayed open across a separate switch between two different weight exports. While registry setup was paused, no new-policy call was selected or dispatched. All 20 actor and four auxiliary calls completed once. The three engines retained their process identities. |
+
+The handoff check ran the actual serving engines and used synthetic token histories without a learner. The training check exercised save and resume. Neither measures an end-to-end speed advantage of this release. Only the two-Spark mixed topology ran on hardware for this feature. The one-Spark path and failure injection cases have local regression coverage.
 
 The local [proxy race tests](../tests/test_generation_admission.py) and [publisher tests](../tests/test_joint_publication.py) cover partial registration, stale control requests, lost acknowledgements, cancelled turns, expired deadlines and simulated physical workers. The SMG integration uses the actual pinned router executable on loopback.

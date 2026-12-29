@@ -1,6 +1,6 @@
 # DIYRL release notes
 
-## Unreleased · v0.3.2 candidate
+## [v0.3.2](https://github.com/maziars/DIYRL/releases/tag/v0.3.2) (2026-12-29)
 
 - Add opt-in joint admission for asynchronous Spark disk sidecars with a Mac. Workers load concurrently and begin accepting the new policy together. The default remains immediate admission.
 - Scope activation, retries and drains to the verified worker generation. Preserve open TITO sessions while replacing physical serving workers.
