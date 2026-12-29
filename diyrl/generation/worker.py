@@ -107,6 +107,7 @@ class MacSGLang:
         prefix_cache: bool = False, max_total_tokens: int | None = None, trajectory_timeout: float = TRAJECTORY_TIMEOUT,
         qwen35_prefill_block: int | None = None, recurrent_slots: int | None = None,
         finish_pool_writes: bool = False, auto_kv_token_cap: int | None = None,
+        shared_kv_tokens: int | None = None, private_kv_tokens: int | None = None,
     ):
         self.cache = cache
         self.python = python
@@ -121,6 +122,14 @@ class MacSGLang:
             if qwen35_prefill_block is None or max_total_tokens is not None:
                 raise ValueError("An automatic KV cap requires Qwen3.5 and --max-total-tokens auto")
             mlx_capacity.validate_cap(auto_kv_token_cap, context_length)
+        self.requested_capacity = None
+        if shared_kv_tokens is not None or private_kv_tokens is not None:
+            if shared_kv_tokens is None or private_kv_tokens is None:
+                raise ValueError("Specify both --shared-kv-tokens and --private-kv-tokens")
+            if not finish_pool_writes or max_total_tokens is not None or auto_kv_token_cap is not None:
+                raise ValueError("Explicit pools require --finish-pool-writes and auto admission without another cap")
+            self.requested_capacity = mlx_capacity.Capacity(shared_kv_tokens, private_kv_tokens)
+            self.requested_capacity.validate(context_length, slots)
         self.auto_kv_token_cap = auto_kv_token_cap
         self.finish_pool_writes = finish_pool_writes
         self.recurrent_slots = recurrent_slots
@@ -190,6 +199,7 @@ class MacSGLang:
             if self.max_total_tokens is None:
                 capacity = await asyncio.to_thread(
                     mlx_capacity.profile, self.python, path, manifest.context_length, self.slots, recycle, self.recurrent_slots,
+                    requested=self.requested_capacity,
                 )
                 if self.auto_kv_token_cap is not None:
                     capacity = capacity.capped(self.auto_kv_token_cap, manifest.context_length)
@@ -615,6 +625,8 @@ def main() -> None:
                         help="Materialize Qwen3.5 shared MLX KV writes after prefill and request release")
     parser.add_argument("--recurrent-slots", type=int, help="Qwen3.5 MLX snapshot pool, default 4 per request")
     parser.add_argument("--qwen35-prefill-block", type=int, help="Enable the patched Qwen3.5 hybrid prefix cache at this block size")
+    parser.add_argument("--shared-kv-tokens", type=int, help="Exact Qwen3.5 shared KV positions, with private budget")
+    parser.add_argument("--private-kv-tokens", type=int, help="Exact aggregate private reservation positions")
     parser.add_argument("--auto-kv-token-cap", type=int,
                         help="Upper bound in positions for each automatic Qwen3.5 shared and private KV budget")
     parser.add_argument("--max-total-tokens", type=token_budget,
@@ -637,6 +649,7 @@ def main() -> None:
         trajectory_timeout=args.trajectory_timeout, qwen35_prefill_block=args.qwen35_prefill_block,
         recurrent_slots=args.recurrent_slots, finish_pool_writes=args.finish_pool_writes,
         auto_kv_token_cap=args.auto_kv_token_cap,
+        shared_kv_tokens=args.shared_kv_tokens, private_kv_tokens=args.private_kv_tokens,
     )
     uvicorn.run(create_app(worker, args.token_file.expanduser().read_text().strip()), host=args.host, port=args.port)
 

@@ -38,6 +38,12 @@ class Capacity:
     shared: int
     private: int
 
+    def validate(self, context: int, slots: int) -> None:
+        if type(self.shared) is not int or self.shared % 512 or not context <= self.shared <= context * slots:
+            raise ValueError("Shared KV must be 512-aligned and fit between one context and all serving slots")
+        if type(self.private) is not int or not private_tokens(context) <= self.private <= slots * private_tokens(context):
+            raise ValueError("Private KV must fit at least one full rounded context and at most all serving slots")
+
     def capped(self, limit: int, context: int) -> "Capacity":
         """Limit each pool independently while preserving automatic admission."""
         validate_cap(limit, context)
@@ -45,25 +51,40 @@ class Capacity:
 
 
 def plan(*, available: int, metal: int, weights: int, recycle: int, context: int, slots: int,
-         recurrent_slots: int | None = None) -> Capacity:
-    """Estimate once at startup. Leave a quarter for the OS, other allocations and temporary activations."""
+         recurrent_slots: int | None = None, requested: Capacity | None = None) -> Capacity:
+    """Plan once at startup. The default keeps a quarter free. Explicit pools must pass preflight."""
     if min(available, metal, weights, context, slots) <= 0 or recycle < 0:
         raise ValueError("Invalid MLX memory or model size")
     # Reserve two model copies, every shared snapshot, and one live state per request.
     snapshots = slots * 4 if recurrent_slots is None else recurrent_slots
     if snapshots < slots * 4:
         raise ValueError("MLX requires at least four recurrent slots per request")
-    remaining = min(available, metal) * 3 // 4 - 2 * weights - recycle - (slots + snapshots) * _STATE_BYTES
+    budget = min(available, metal)
+    fixed = 2 * weights + recycle + (slots + snapshots) * _STATE_BYTES
+    remaining = budget * 3 // 4 - fixed
     # Shared KV, private KV, transient radix writes and contiguous-cache growth.
     positions = remaining // (4 * _KV_BYTES)
     shared = min(context * slots, positions // 512 * 512)
     if shared < context or positions < private_tokens(context):
         raise ValueError("Insufficient MLX memory for one full context. Free memory or reduce context length or slots.")
-    return Capacity(shared, min(positions, slots * private_tokens(context)))
+    automatic = Capacity(shared, min(positions, slots * private_tokens(context)))
+    if requested is None:
+        return automatic
+    requested.validate(context, slots)
+    if requested.private > automatic.private:
+        raise ValueError("Requested private KV exceeds the automatic admission budget")
+    if requested.shared > automatic.shared:
+        # Opt-in profile with evaluated writes. Budget the actual shared pool
+        # and two private-sized transients for growth and copy work. This is
+        # a startup estimate, not a guarantee against subsequent RAM pressure.
+        needed = fixed + (requested.shared + 3 * requested.private) * _KV_BYTES + 24 * _GIB
+        if needed > budget:
+            raise ValueError(f"Insufficient memory for requested KV pools: need {needed} bytes, have {budget}")
+    return requested
 
 
 def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str,
-            recurrent_slots: int | None = None) -> Capacity:
+            recurrent_slots: int | None = None, *, requested: Capacity | None = None) -> Capacity:
     """Query Metal in the serving environment, which may differ from the controller's environment."""
     config = json.loads((path / "config.json").read_text())
     text = config.get("text_config", config)
@@ -77,7 +98,7 @@ def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str
     weights = sum(p.stat().st_size for p in path.glob("*.safetensors"))
     return plan(available=available, metal=metal, weights=weights, recycle=int(float(recycle_gib) * _GIB),
                 context=context, slots=slots,
-                recurrent_slots=recurrent_slots)
+                recurrent_slots=recurrent_slots, requested=requested)
 
 
 class Admission:

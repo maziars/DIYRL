@@ -88,6 +88,33 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(worker.native_profile["active_token_budget"], 655360)
             self.assertTrue(worker.native_profile["pool_write_barrier"])
 
+    async def test_explicit_shared_pool_and_private_limit_reach_different_owners(self):
+        with TemporaryDirectory() as root:
+            worker = MacSGLang(CheckpointCache(Path(root)), Path("python"), 64, 66560, 1200,
+                               qwen35_prefill_block=512, finish_pool_writes=True,
+                               shared_kv_tokens=2_097_152, private_kv_tokens=1_055_750)
+            self.addAsyncCleanup(worker.http.aclose)
+            manifest = SimpleNamespace(version="v1", context_length=66560)
+            (Path(root) / manifest.version).mkdir()
+            launch = AsyncMock(side_effect=OSError("stop before launch"))
+            with (patch("diyrl.generation.worker.check_model"),
+                  patch("diyrl.generation.mlx_capacity.profile", side_effect=lambda *a, requested: requested),
+                  patch("asyncio.create_subprocess_exec", launch)):
+                with self.assertRaisesRegex(OSError, "stop before launch"):
+                    await worker._start(manifest)
+            args = launch.call_args.args
+            self.assertEqual(args[args.index("--max-total-tokens")+1], "2097152")
+            plugin = dict(pid=7, reload=True, reclaim=True, prefill_block=512, decode_width=64, slots=64,
+                          max_input_tokens=66554, max_context_tokens=66559, max_total_tokens=2_097_152,
+                          pool_write_barrier=True, snapshots=dict(installed=True, enabled=True, capacity=256))
+            with patch.object(worker.http, "get", AsyncMock(return_value=httpx.Response(
+                200, request=httpx.Request("GET", "http://native.test"),
+                json={"internal_states": [{"diyrl_mlx": plugin}]},
+            ))):
+                await worker._plugin_pid()
+            self.assertEqual(worker.admission.capacity, Capacity(2_097_152, 1_055_750))
+            self.assertEqual(worker.native_profile["active_token_budget"], 1_055_750)
+
     async def test_real_lengths_control_admission_and_waiter_cancellation(self):
         gate = Admission(Capacity(8192, 8192), 4, 8185, 8190)
         entered = []
@@ -170,3 +197,32 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(w.idle.is_set())
                 self.assertEqual(calls, ["/generate", "/abort_request"])
                 self.assertEqual(w.admission.unconfirmed, {"dispatched"})
+
+
+class AsymmetricBudgetTests(unittest.TestCase):
+    def test_asymmetric_shared_growth_keeps_private_admission_and_checks_memory(self):
+        parameters = dict(available=232*GIB, metal=240*GIB, weights=8_411_557_504, recycle=4*GIB,
+                          slots=64, context=66560)
+        requested = Capacity(2_097_152, 1_055_750)
+        self.assertLess(plan(**parameters).shared, requested.shared)
+        self.assertEqual(plan(**parameters, requested=requested), requested)
+        self.assertEqual(plan(**parameters, requested=Capacity(655360, 655360)), Capacity(655360, 655360))
+        for field in ("available", "metal"):
+            with self.assertRaisesRegex(ValueError, "Insufficient memory"):
+                plan(**{**parameters, field: 219*GIB}, requested=requested)
+        with self.assertRaisesRegex(ValueError, "private KV exceeds"):
+            plan(**parameters, requested=Capacity(2_097_152, 2_097_152))
+        for invalid in (Capacity(2_097_153, 1_055_750), Capacity(2_097_152, 65536),
+                        Capacity(64000, 1_055_750), Capacity(2_097_152, True)):
+            with self.assertRaises(ValueError):
+                plan(**parameters, requested=invalid)
+
+    def test_unsafe_or_partial_overrides_rejected(self):
+        with TemporaryDirectory() as root:
+            cache = CheckpointCache(Path(root))
+            settings = dict(qwen35_prefill_block=512, finish_pool_writes=True, shared_kv_tokens=2_097_152,
+                            private_kv_tokens=1_055_750)
+            for invalid in (dict(finish_pool_writes=False), dict(shared_kv_tokens=None), dict(private_kv_tokens=None),
+                            dict(auto_kv_token_cap=655360), dict(max_total_tokens=2_097_152)):
+                with self.assertRaises(ValueError):
+                    MacSGLang(cache, Path("python"), 64, 66560, 1200, **{**settings, **invalid})
