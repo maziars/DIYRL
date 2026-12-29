@@ -179,6 +179,7 @@ def train(args) -> None:
     if not hybrid:
         args.diyrl_spark_adapter = "none"
     args.diyrl_spark_slots_per_worker = spark_slots
+    args.diyrl_generation_admission = os.environ.get("DIYRL_GENERATION_ADMISSION", "immediate")
     if mac_slots := os.environ.get("DIYRL_MAC_GENERATION_SLOTS"):
         args.diyrl_mac_generation_slots = int(mac_slots)
     args.diyrl_checkpoint_cadence = cadence

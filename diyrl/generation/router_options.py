@@ -5,6 +5,8 @@ DEFAULT_PORT = 30000
 
 def add_options(parser):
     group = parser.add_argument_group("Hybrid generation routing")
+    group.add_argument("--generation-admission", choices=("immediate", "joint"), default="immediate",
+                       help="Admit async disk workers as ready or open the planned set together after verification")
     group.add_argument("--hybrid-router", choices=("local", "smg"), default="local",
                        help="Use DIYRL's local selector (default) or one SGLang Router for disk sidecars")
     group.add_argument("--router-cache-threshold", type=float,
@@ -17,7 +19,9 @@ def add_options(parser):
                        help="Free each hybrid generation slot between calls while keeping the TITO session (automatic for SMG)")
 
 
-def resolve_options(args, *, disk_sidecar, hybrid=True):
+def resolve_options(args, *, disk_sidecar, hybrid=True, asynchronous=False, mac=False):
+    if args.generation_admission == "joint" and not (asynchronous and hybrid and disk_sidecar and mac):
+        raise ValueError("--generation-admission joint needs async disk-sidecar generation with a Mac")
     if args.release_after_turn and not hybrid:
         raise ValueError("--release-after-turn requires colocated Spark generation")
     if args.hybrid_router == "local":
@@ -50,15 +54,17 @@ def resolve_options(args, *, disk_sidecar, hybrid=True):
         raise ValueError("--router-balance-rel-threshold must be finite, fit float32 and be at least 1")
 
 
-def validate_options(parser, args, *, disk_sidecar, hybrid=True):
+def validate_options(parser, args, **placement):
     try:
-        resolve_options(args, disk_sidecar=disk_sidecar, hybrid=hybrid)
+        resolve_options(args, **placement)
     except ValueError as exc:
         parser.error(str(exc))
 
 
 def proxy_arguments(args):
     flags = ["--release-after-turn"] if args.release_after_turn else []
+    if args.generation_admission == "joint":
+        flags.extend(["--generation-admission", "joint"])
     if args.hybrid_router == "smg":
         flags.extend([
             "--hybrid-router", "smg", "--router-port", str(args.router_port),

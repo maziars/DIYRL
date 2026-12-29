@@ -72,6 +72,7 @@ class SharedRouter:
                                       limits=httpx.Limits(max_connections=None, max_keepalive_connections=96))
         self.process = None
         self.registry_failed = False
+        self.verified_members = 0
         self.lock = asyncio.Lock()
         self.adapters: dict[str, Adapter] = {}
         self.tickets: dict[str, Ticket] = {}
@@ -80,7 +81,8 @@ class SharedRouter:
                              actor=0, auxiliary=0, admission_seconds=0.)
 
     def status(self):
-        return dict(self.counters, pending=len(self.tickets), members=len(self.adapters),
+        return dict(self.counters, pending=len(self.tickets), members=self.verified_members,
+                    registry_failed=self.registry_failed, registering=self.lock.locked(),
                     running=self.process is not None and self.process.returncode is None,
                     **{k: v for k, v in self.settings.items() if k.endswith("threshold")})
 
@@ -136,15 +138,27 @@ class SharedRouter:
         self.check()
         response = await self.admin.get("/workers")
         response.raise_for_status()
-        return {row["url"]: row for row in response.json()["workers"]}
+        rows = response.json()["workers"]
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row[key].strip()
+                                                 for key in ("id", "url"))
+            for row in rows
+        ):
+            raise RuntimeError("SMG returned a malformed registry")
+        if any(type(row.get("is_healthy", row.get("healthy", False))) is not bool for row in rows):
+            raise RuntimeError("SMG returned invalid worker health")
+        by_url = {row["url"]: row for row in rows}
+        if len(rows) != len(by_url) or len({row["id"] for row in rows}) != len(rows):
+            raise RuntimeError("SMG returned duplicate worker URLs or IDs")
+        return by_url
 
     async def _wait_registry(self):
         async with asyncio.timeout(12):
             while True:
                 rows = await self._rows()
-                if set(rows) == {a.url for a in self.adapters.values()}:
+                if len(rows) == len(self.adapters) and set(rows) == {a.url for a in self.adapters.values()}:
                     if all(rows[a.url]["model_id"] == a.worker.ready.version and
-                           rows[a.url].get("is_healthy", rows[a.url].get("healthy", False))
+                           rows[a.url].get("is_healthy", rows[a.url].get("healthy", False)) is True
                            for a in self.adapters.values()):
                         for adapter in self.adapters.values():
                             adapter.router_id = rows[adapter.url]["id"]
@@ -188,15 +202,20 @@ class SharedRouter:
             await runner.cleanup()
             raise
 
-    async def sync(self, workers):
+    async def sync(self, workers, *, commit=None):
         """Serialize asynchronous registry mutations. Local admission remains authoritative."""
         async with self.lock:
             self.check()
             try:
                 await self._reconcile(workers)
+                if commit is not None:
+                    self.check()
+                    commit()
+                self.verified_members = len(self.adapters)
             except BaseException:
                 # A cancelled POST/DELETE may still complete. Never trust or
                 # reuse a partly confirmed registry. close() owns all listeners.
+                self.verified_members = 0
                 self.registry_failed = True
                 raise
 
@@ -272,6 +291,7 @@ class SharedRouter:
         await asyncio.gather(*self.tasks, return_exceptions=True)
         await asyncio.gather(*(a.runner.cleanup() for a in self.adapters.values()), return_exceptions=True)
         self.adapters.clear()
+        self.verified_members = 0
         await self.http.aclose()
         await self.admin.aclose()
         if self.process is not None and self.process.returncode is None:

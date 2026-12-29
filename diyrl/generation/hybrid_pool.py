@@ -11,83 +11,25 @@ import math
 import os
 from pathlib import Path
 from time import monotonic
-from typing import Literal
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 import httpx
-from pydantic import BaseModel, Field, field_validator, model_validator
 import uvicorn
 
 from diyrl.gb10.proxy import GB10RouterClient, tito_app
 from diyrl.profiles import PROFILES, QWEN3
 
 from . import router_options
-from .protocol import Version, WorkerID
+from .admission import Backend, Cohort, DrainRequest, Publication, PublicationGate, Worker, WorkerReady, _origin
+from .protocol import WorkerID
 from .config import synchronous_rollouts, uses_spark_disk_workers
 from .lease_cleanup import ReleaseMetrics, release_lease
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, acquisition_id, policy_lag
 
 
 logger = logging.getLogger(__name__)
-Backend = Literal["mac", "cuda"]
 # Distinct from "no capacity": the membership change already happened.
 _RESELECT = object()
-
-
-def _origin(value: str) -> str:
-    parsed = urlsplit(value)
-    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
-            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment or parsed.port == 0):
-        raise ValueError("The generation worker URL must be an HTTP(S) origin")
-    return value.rstrip("/")
-
-
-class WorkerReady(BaseModel):
-    backend: Backend
-    url: str
-    slots: int = Field(gt=0)
-    version: Version
-    native_version: str = Field(min_length=1)
-    max_input_tokens: int | None = Field(default=None, gt=0)
-    max_context_tokens: int | None = Field(default=None, gt=0)
-
-    _validate_origin = field_validator("url")(_origin)
-
-    @model_validator(mode="after")
-    def check_versions(self):
-        if self.native_version.strip().lower() in {"", "-1", "none", "unknown"}:
-            raise ValueError("The worker must confirm a native policy version")
-        if self.backend == "mac" and self.native_version != self.version:
-            raise ValueError("Mac workers publish the canonical policy version directly")
-        return self
-
-    def fits(self, prompt_tokens: int, new_tokens: int) -> bool:
-        return (
-            (self.max_input_tokens is None or prompt_tokens <= self.max_input_tokens)
-            and (self.max_context_tokens is None or prompt_tokens + new_tokens <= self.max_context_tokens)
-        )
-
-
-class Cohort(BaseModel):
-    version: Version
-    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    workers: dict[WorkerID, WorkerReady]
-
-
-class DrainRequest(BaseModel):
-    backend: Backend
-    timeout: float = Field(default=600, gt=0, le=3600)
-
-
-@dataclass
-class Worker:
-    worker_id: str
-    ready: WorkerReady
-    accepting: bool = True
-    failed: bool = False
-    reserved: int = 0
-    first_failure: str | None = None
 
 
 @dataclass
@@ -115,7 +57,7 @@ class HybridRouterClient(GB10RouterClient):
         trajectory_timeout: float = TRAJECTORY_TIMEOUT, cohort_origins: dict[str, str] | None = None,
         individual_admission: bool = False, require_exact_policy: bool = False,
         router_origin: str = "http://127.0.0.1", release_after_turn: bool = False,
-        shared_router=None, **transport_options,
+        shared_router=None, joint_slots: dict[Backend, int] | None = None, **transport_options,
     ):
         if not token:
             raise ValueError("The generation worker token file is empty")
@@ -132,6 +74,12 @@ class HybridRouterClient(GB10RouterClient):
                 raise ValueError("Expected one or two distinct Spark origins and the configured Mac, if present")
         if shared_router is not None and self.disk_origins is None:
             raise ValueError("A shared router requires verified disk-sidecar endpoints")
+        if joint_slots is not None and not (
+            individual_admission and self.disk_origins and self.mac_origin
+            and set(joint_slots) == {"mac", "cuda"} and min(joint_slots.values()) > 0
+        ):
+            raise ValueError("Joint admission requires asynchronous disk sidecars and a Mac generator")
+        self.publications = PublicationGate(joint_slots) if joint_slots else None
         self.shared_router = shared_router
         self.release_after_turn = release_after_turn or shared_router is not None
         self.atomic_cohort = self.disk_origins is not None and not individual_admission
@@ -211,6 +159,8 @@ class HybridRouterClient(GB10RouterClient):
             self.closing_cohort = False
 
     def open_worker(self, worker_id: str, ready: WorkerReady) -> None:
+        if self.publications is not None:
+            raise HTTPException(409, "Use a verified phase publication instead of individual admission")
         if self.atomic_cohort:
             raise HTTPException(409, "Use atomic cohort publication for synchronous generation")
         if self.disk_origins is not None:
@@ -234,6 +184,8 @@ class HybridRouterClient(GB10RouterClient):
         self.changed.set()
 
     def register(self, session: str, target: RolloutTarget) -> None:
+        if self.publications is not None and self.publications.closed:
+            raise HTTPException(503, "Generation proxy is shutting down")
         self._expire()
         if self.require_exact_policy:
             version = f"{target.run}-{target.rollout_id:06d}"
@@ -313,6 +265,13 @@ class HybridRouterClient(GB10RouterClient):
                     self._forget(session, episode)
 
     async def drain(self, request: DrainRequest) -> dict:
+        if self.publications is not None:
+            return await self.publications.drain(self, request)
+        if request.publication_id is not None:
+            raise HTTPException(409, "This proxy does not use versioned phase admission")
+        return await self._drain(request)
+
+    async def _drain(self, request: DrainRequest) -> dict:
         if request.backend in self.draining:
             raise HTTPException(409, "A drain is already running for this backend")
         self.draining.add(request.backend)
@@ -352,7 +311,7 @@ class HybridRouterClient(GB10RouterClient):
         latest = episode.last_served_version or (episode.turns[-1]["version"] if episode.turns else None)
         for worker in self.workers.values():
             ready = worker.ready
-            if not worker.accepting or worker.failed or worker.worker_id in excluded:
+            if not worker.accepting or worker.failed or (worker.worker_id, ready.version) in excluded:
                 continue
             if not ready.fits(prompt_tokens, new_tokens):
                 continue
@@ -363,7 +322,7 @@ class HybridRouterClient(GB10RouterClient):
             if latest is None or lag <= policy_lag(latest, episode.target):
                 yield lag, worker
 
-    def _choose(self, episode: Episode, excluded: set[str], prompt_tokens: int, new_tokens: int) -> Worker | None:
+    def _choose(self, episode: Episode, excluded: set[tuple[str, str]], prompt_tokens: int, new_tokens: int) -> Worker | None:
         candidates = [
             (lag, w.reserved / w.ready.slots, w.worker_id, w)
             for lag, w in self._eligible(episode, excluded, prompt_tokens, new_tokens)
@@ -436,6 +395,8 @@ class HybridRouterClient(GB10RouterClient):
         try:
             async with asyncio.timeout(min(self.admission_timeout, max(0., episode.deadline - monotonic()))):
                 while True:
+                    if self.publications is not None and self.publications.closed:
+                        raise HTTPException(503, "Generation proxy is shutting down")
                     if episode.release_error:
                         raise HTTPException(503, episode.release_error)
                     if self.atomic_cohort and self.cohort is None:
@@ -468,7 +429,7 @@ class HybridRouterClient(GB10RouterClient):
                                     raise
                                 response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
                             if response.status_code in {429, 503}:
-                                excluded.add(worker.worker_id)
+                                excluded.add((worker.worker_id, worker.ready.version))
                                 self._finish_selection(episode)
                                 await asyncio.shield(self._start_release(session, episode))
                                 continue
@@ -564,6 +525,8 @@ class HybridRouterClient(GB10RouterClient):
                 sampling_params = {**sampling_params, "max_new_tokens": budget}
             client, endpoint = self._endpoint(routing_key, worker)
             episode.dispatched.add(request_id)
+            if self.publications is not None:
+                self.publications.first_dispatch.setdefault(worker.worker_id, monotonic() - self.publications.opened)
             # A failed connection has sent no HTTP request. Keep the same lease,
             # endpoint and request ID for one retry. Never replay a write or read
             # failure: the model may already have sampled the turn.
@@ -668,7 +631,12 @@ class HybridRouterClient(GB10RouterClient):
     def status(self) -> dict:
         self._expire()
         router = {"router": self.shared_router.status()} if self.shared_router is not None else {}
-        return {**router, "workers": {
+        publication = self.publications.receipt if self.publications is not None else None
+        admission = {} if self.publications is None else {
+            "proxy_epoch": self.publications.epoch, "publication": publication,
+            "configured_workers": self.disk_origins, "routing_slots": self.publications.slots,
+        }
+        return {**router, **admission, "workers": {
             worker_id: {
                 **worker.ready.model_dump(), "accepting": worker.accepting, "failed": worker.failed,
                 "first_failure": worker.first_failure,
@@ -689,6 +657,9 @@ class HybridRouterClient(GB10RouterClient):
     async def close(self) -> None:
         for worker in self.workers.values():
             worker.accepting = False
+        self.changed.set()
+        if self.publications is not None:
+            await self.publications.close()
         await asyncio.gather(*(self.drop(session) for session in list(self.episodes)))
         if self.shared_router is not None:
             await self.shared_router.close()
@@ -710,6 +681,18 @@ def add_hybrid_routes(app: FastAPI, pool: HybridRouterClient) -> None:
     async def open_worker(worker_id: WorkerID, ready: WorkerReady):
         pool.open_worker(worker_id, ready)
         await pool.sync_router()
+
+    @router.put("/publication")
+    async def publish(publication: Publication):
+        if pool.publications is None:
+            raise HTTPException(409, "Joint asynchronous admission is disabled")
+        return await pool.publications.publish(pool, publication)
+
+    @router.delete("/publication/{publication_id}")
+    async def abort_publication(publication_id: str):
+        if pool.publications is None:
+            raise HTTPException(409, "Joint asynchronous admission is disabled")
+        return pool.publications.cancel(publication_id)
 
     @router.put("/cohort", status_code=204)
     async def open_cohort(cohort: Cohort):
@@ -761,7 +744,8 @@ def main() -> None:
     parser.add_argument("--router-port", type=int, default=router_options.DEFAULT_PORT)
     router_options.add_options(parser)
     args = parser.parse_args()
-    router_options.validate_options(parser, args, disk_sidecar=uses_spark_disk_workers())
+    router_options.validate_options(parser, args, disk_sidecar=uses_spark_disk_workers(),
+                                    asynchronous=not synchronous_rollouts(), mac=bool(args.worker))
     if not all(math.isfinite(value) and value > 0 for value in (
         args.request_timeout, args.admission_timeout, args.trajectory_timeout,
     )):
@@ -781,9 +765,13 @@ def main() -> None:
         from .smg import SharedRouter
 
         shared_router = SharedRouter(args)
+    joint_slots = None
+    if args.generation_admission == "joint":
+        joint_slots = {"cuda": int(os.environ["DIYRL_SPARK_GENERATION_SLOTS"]),
+                       "mac": int(os.environ["DIYRL_MAC_GENERATION_SLOTS"])}
     pool = HybridRouterClient(
         args.worker, args.token_file.read_text().strip(), capture=args.capture_native,
-        shared_router=shared_router, release_after_turn=args.release_after_turn,
+        shared_router=shared_router, release_after_turn=args.release_after_turn, joint_slots=joint_slots,
         request_timeout=args.request_timeout, admission_timeout=args.admission_timeout,
         trajectory_timeout=args.trajectory_timeout, cohort_origins=origins, individual_admission=not strict,
         require_exact_policy=strict, router_origin=router_origin,

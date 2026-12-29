@@ -104,3 +104,21 @@ class RouterOptionsTests(unittest.TestCase):
             for value in values:
                 with self.subTest(flag=flag, value=value), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                     self.parse([*base, "--hybrid-router", "smg", flag, value])
+
+    def test_joint_admission_is_explicit_and_independent_of_the_selector(self):
+        from diyrl.train import worker_environment
+
+        for nodes in ("one-spark", "two-sparks"):
+            for selector in ("local", "smg"):
+                flags = ["--hybrid-router", selector]
+                base = self.parse(self.render(*flags, layout=nodes+"-mac.toml"))
+                joint = self.parse(self.render(*flags, "--generation-admission", "joint", layout=nodes+"-mac.toml"))
+                self.assertEqual(trainer_command(base), trainer_command(joint))
+                self.assertNotIn("--generation-admission", proxy_command(base))
+                proxy = proxy_command(joint)
+                self.assertEqual(proxy[proxy.index("--generation-admission")+1], "joint")
+                joint.mac_generation_slots, joint.mac_worker_id = 16, "test-studio"
+                self.assertEqual(worker_environment(joint)["DIYRL_GENERATION_ADMISSION"], "joint")
+        for flags in (["--rollout-mode", "sync"], ["--generation", "mac"], ["--generation", "spark"]):
+            with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.render(*flags, "--generation-admission", "joint")

@@ -198,7 +198,8 @@ def arguments() -> argparse.Namespace:
     elif args.spark_disk_workers is not None:
         parser.error("--spark-disk-workers requires the disk-sidecar adapter")
     router_options.validate_options(parser, args, disk_sidecar=args.spark_adapter == "disk-sidecar",
-                                    hybrid=bool(args.spark_generation_slots))
+                                    hybrid=bool(args.spark_generation_slots), asynchronous=args.async_rollout,
+                                    mac=bool(args.generation_worker))
     if args.expected_initial_policy and (
         not (args.generation_worker or args.spark_generation_slots) or not args.expected_initial_policy.is_dir()
     ):
@@ -464,6 +465,7 @@ def worker_environment(args: argparse.Namespace) -> dict[str, str]:
     if args.spark_disk_workers:
         environment.update(
             DIYRL_SPARK_DISK_WORKERS=json.dumps(args.spark_disk_workers, sort_keys=True),
+            DIYRL_GENERATION_ADMISSION=args.generation_admission,
             DIYRL_MAC_WORKER_ID=args.mac_worker_id if args.generation_worker else "",
         )
     if args.resume_prompt_sha256:

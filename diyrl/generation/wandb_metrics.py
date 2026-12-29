@@ -19,6 +19,7 @@ ROLLOUT_COLUMNS = (
 PHASE_FIELDS = {
     "export": ("cuda_ipc",),
     "verify_initial_policy": ("tensors",),
+    "joint_admission": ("physical_workers", "endpoints", "open_sessions", "waiting_turns", "max_hold_seconds"),
     "cohort_manifest": ("weight_files", "policy_weights_changed", "previous_policy_available"),
     "save": ("cursor_iteration",),
     "publish": (
@@ -79,7 +80,12 @@ def phase_metrics(event):
     values.update(_numbers(prefix, event, ("seconds", "unix_seconds", *PHASE_FIELDS.get(phase, ()))))
     if phase == "publish" and event.get("load_mode") in ("initial", "in_place"):
         values[f"{prefix}/in_place"] = int(event["load_mode"] == "in_place")
+    if phase == "joint_admission":
+        holds = event.get("hold_seconds", {})
+        values.update(_numbers(f"{prefix}/hold_seconds", holds, holds))
     if phase in ("mac_pool_drain", "spark_drain", "cohort_drain"):
+        dispatch = event.get("result", {}).get("first_dispatch_seconds", {})
+        values.update(_numbers(f"{prefix}/first_dispatch_seconds", dispatch, dispatch))
         router = event.get("result", event).get("router", {})
         values.update(_numbers(f"{prefix}/router", router, (
             "actor", "auxiliary", "selected", "stale", "capacity_waits", "constrained", "errors",

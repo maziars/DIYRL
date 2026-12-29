@@ -103,7 +103,8 @@ def command(args, inventory):
     if args.pg_contract:
         cmd.extend(["--pg-contract", args.pg_contract])
     disk = slots > 0 and adapters[0] == "disk-sidecar"
-    router_options.resolve_options(args, disk_sidecar=disk, hybrid=bool(slots))
+    router_options.resolve_options(args, disk_sidecar=disk, hybrid=bool(slots),
+                                   asynchronous=rollout_mode == "async", mac=mac)
     cmd.extend(router_options.proxy_arguments(args))
     if args.hybrid_router == "local" and args.router_port != router_options.DEFAULT_PORT:
         cmd.extend(["--router-port", str(args.router_port)])

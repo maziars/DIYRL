@@ -275,3 +275,12 @@ class RouterRaceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "registry"):
             await self.turn()
         self.assertFalse(self.calls or self.choices)
+
+    async def test_raw_registry_must_have_distinct_identifiable_healthy_rows(self):
+        item = dict(url="http://127.0.0.1:1", id="worker", model_id=NEW, is_healthy=True)
+        for rows in ([{**item, "id": ""}], [{**item, "is_healthy": "false"}],
+                     [item, {**item, "id": "new"}], [item, {**item, "url": "http://127.0.0.1:2"}]):
+            response = httpx.Response(200, request=httpx.Request("GET", "http://test"), json={"workers": rows})
+            with self.subTest(rows=rows), patch.object(self.router.admin, "get", return_value=response):
+                with self.assertRaises(RuntimeError):
+                    await self.router._rows()

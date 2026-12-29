@@ -55,32 +55,44 @@ class SparkDiskPool:
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-    def activate(self, path, manifest):
+    def begin_activation(self, manifest):
+        """The owner must be able to fence every release before any upload can start."""
         if self.target is not None and self.target != manifest.version:
             raise RuntimeError("Release the previous Spark phase before activating another")
         self.target = manifest.version
+
+    def prepare_worker(self, name, path, manifest, deadline=None):
+        """Run in a worker thread. Only the coordinator may update pool ownership."""
+        if self.target != manifest.version:
+            raise RuntimeError("Activation belongs to a retired Spark policy")
+        origin = self.origins[name]
         identity = manifest_digest(manifest)
+        with worker_client(origin, self.token_file) as client:
+            item = publish(client, path, manifest.version, manifest.context_length,
+                           manifest=manifest, activation_timeout=self.timeout, deadline=deadline)
+        if (item.get("worker_id") != name or item.get("state") != "ready"
+                or item.get("manifest_sha256") != identity or item.get("native_version") != manifest.version
+                or item.get("child_pid", 0) <= 0 or min(item["slots"], item["max_input_tokens"], item["max_context_tokens"]) <= 0):
+            raise RuntimeError(f"Spark {name} returned an invalid readiness receipt")
+        if self.keep_alive:
+            ids = (item["child_pid"], item["scheduler_pid"])
+            if (item["kv_bytes"] <= 0 or min(ids) <= 0 or
+                    (self.parked and (ids != self.engines[name] or item.get("load_mode") != "in_place"))):
+                raise RuntimeError(f"Spark {name} did not resume its original engine with a fresh cache")
+        return {**item, "url": origin}
 
-        def start(name, origin):
-            with worker_client(origin, self.token_file) as client:
-                item = publish(client, path, manifest.version, manifest.context_length,
-                               manifest=manifest, activation_timeout=self.timeout)
-            if (item.get("worker_id") != name or item.get("state") != "ready"
-                    or item.get("manifest_sha256") != identity or item.get("native_version") != manifest.version
-                    or item.get("child_pid", 0) <= 0 or min(item["slots"], item["max_input_tokens"], item["max_context_tokens"]) <= 0):
-                raise RuntimeError(f"Spark {name} returned an invalid readiness receipt")
-            if self.keep_alive:
-                ids = (item["child_pid"], item["scheduler_pid"])
-                if (item["kv_bytes"] <= 0 or min(ids) <= 0 or
-                        (self.parked and (ids != self.engines[name] or item.get("load_mode") != "in_place"))):
-                    raise RuntimeError(f"Spark {name} did not resume its original engine with a fresh cache")
-            return {**item, "url": origin}
+    def confirm_activation(self, version, receipts):
+        if self.target != version or set(receipts) != set(self.origins):
+            raise RuntimeError("Cannot confirm an incomplete or retired Spark activation")
+        if self.keep_alive:
+            self.engines = {name: (r["child_pid"], r["scheduler_pid"]) for name, r in receipts.items()}
+        self.parked = None
 
+    def activate(self, path, manifest):
+        self.begin_activation(manifest)
         try:
-            receipts = self._each(start, self.timeout)
-            if self.keep_alive:
-                self.engines = {name: (r["child_pid"], r["scheduler_pid"]) for name, r in receipts.items()}
-            self.parked = None
+            receipts = self._each(lambda name, _: self.prepare_worker(name, path, manifest), self.timeout)
+            self.confirm_activation(manifest.version, receipts)
             return receipts
         except BaseException:
             self.release()
