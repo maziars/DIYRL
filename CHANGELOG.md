@@ -1,5 +1,14 @@
 # DIYRL release notes
 
+## Unreleased · v0.3.2 candidate
+
+- Add opt-in joint admission for asynchronous Spark disk sidecars with a Mac. Workers load concurrently and begin accepting the new policy together. The default remains immediate admission.
+- Scope activation, retries and drains to the verified worker generation. Preserve open TITO sessions while replacing physical serving workers.
+- Allow one to four SMG addresses for one physical Mac. Keep the controller, cache and lease limits shared.
+- Add opt-in MLX shared-write completion and separate shared and private budgets with automatic admission.
+
+Use the same checkout on the head, sidecars and Mac. The trainer image, dependencies and checkpoint format are unchanged. [Configuration and qualification status](docs/joint-admission.md)
+
 ## [v0.3.1](https://github.com/maziars/DIYRL/releases/tag/v0.3.1) (2026-12-26)
 
 - Add one optional SGLang Router for verified disk-sidecar workers. Tune prefix matching and the absolute and relative load thresholds independently. The local selector is still the default.

@@ -2,6 +2,8 @@
 
 With the Qwen3.5-4B disk-sidecar recipe, one SGLang Router on the head Spark can send each model call to an eligible Spark or Mac. Each engine keeps its own weights and cache. The proxy releases physical slots while the agent interacts with its environment. A logical Dressage session can span many such releases.
 
+The [joint admission option](joint-admission.md) controls when a newly verified pool becomes visible. The separate `--smg-mac-addresses` setting affects placement without multiplying the Mac's memory or request capacity.
+
 ## Start a short run
 
 Use the [existing worker setup](../recipes/README.md#configure-the-workers-your-layout-uses). Configure the physical origins in your inventory. Keep the existing Spark and Studio serving limits. Preview the command without `--run`, then start it on the Ray head.

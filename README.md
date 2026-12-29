@@ -4,6 +4,8 @@ Train agentic LLMs in ALFWorld on one or two NVIDIA DGX Sparks, optionally with 
 
 ## What's new
 
+**Next release candidate.** [Joint generation admission](docs/joint-admission.md) lets the Sparks and Mac load a new policy in parallel and start taking its requests together. Tune the Mac's share of routing decisions and its shared and private KV memory budgets independently. All three changes are opt-in.
+
 **[v0.3.1](https://github.com/maziars/DIYRL/releases/tag/v0.3.1)** adds an optional [shared SGLang Router](docs/shared-router.md) for Qwen3.5 disk-sidecar runs. Use `--hybrid-router smg` to favor a worker that has already seen a prompt prefix. The router shares traffic across the available machines and releases generation slots between agent calls. You can tune when load takes priority over cache reuse. The original local selector remains the default.
 
 **[v0.3.0](https://github.com/maziars/DIYRL/releases/tag/v0.3.0)** adds [zero-gradient skipping](docs/v0.3.0-upgrade.md#zero-gradient-skipping) on one or two Sparks. When the objective permits it, the learner skips segments with no gradient while keeping every rollout in its prompt group and the original loss normalization. With two data-parallel Sparks, DIYRL balances the remaining work across both learners.
