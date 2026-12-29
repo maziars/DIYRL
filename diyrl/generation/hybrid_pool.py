@@ -344,6 +344,7 @@ class HybridRouterClient(GB10RouterClient):
         from .smg import SelectionUnavailable
 
         self._finish_selection(episode)
+        smg.last_alias.set(None)
         smg.check()
         eligible = list(self._eligible(episode, excluded, len(ids), budget))
         if not eligible:

@@ -122,3 +122,15 @@ class RouterOptionsTests(unittest.TestCase):
         for flags in (["--rollout-mode", "sync"], ["--generation", "mac"], ["--generation", "spark"]):
             with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 self.render(*flags, "--generation-admission", "joint")
+
+    def test_mac_address_count_is_independent_of_admission_and_learner(self):
+        for admission in ("immediate", "joint"):
+            base = self.parse(self.render("--hybrid-router", "smg", "--generation-admission", admission))
+            expanded = self.parse(self.render("--hybrid-router", "smg", "--smg-mac-addresses", "4",
+                                              "--generation-admission", admission))
+            proxy = proxy_command(expanded)
+            self.assertEqual(proxy[proxy.index("--smg-mac-addresses")+1], "4")
+            self.assertEqual(trainer_command(base), trainer_command(expanded))
+        for flags in ([], ["--hybrid-router", "smg", "--generation", "spark"]):
+            with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.render(*flags, "--smg-mac-addresses", "2")

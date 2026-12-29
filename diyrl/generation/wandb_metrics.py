@@ -89,7 +89,8 @@ def phase_metrics(event):
         router = event.get("result", event).get("router", {})
         values.update(_numbers(f"{prefix}/router", router, (
             "actor", "auxiliary", "selected", "stale", "capacity_waits", "constrained", "errors",
-            "pending", "members", "admission_seconds",
+            "pending", "members", "admission_seconds", "mac_addresses",
+            "mac_address_0", "mac_address_1", "mac_address_2", "mac_address_3",
         )))
     if phase in ("mac_pool_drain", "cohort_drain"):
         cleanup = event.get("result", event).get("lease_cleanup", {})

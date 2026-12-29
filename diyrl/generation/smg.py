@@ -7,6 +7,7 @@ sampling parameter, abort and lease. A late callback cannot start a generation.
 
 import asyncio
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib.metadata import version
 import json
@@ -34,6 +35,7 @@ class Ticket:
     ids: list[int]
     selected: asyncio.Future
     complete: asyncio.Event = field(default_factory=asyncio.Event)
+    address: str | None = None
 
 
 @dataclass
@@ -42,6 +44,7 @@ class Adapter:
     url: str
     runner: object
     router_id: str = ""
+    name: str = ""
 
 
 class SelectionUnavailable(RuntimeError):
@@ -51,6 +54,10 @@ class SelectionUnavailable(RuntimeError):
 class SharedRouter:
     def __init__(self, args):
         self.port = args.router_port
+        self.mac_addresses = getattr(args, "smg_mac_addresses", 1)
+        if type(self.mac_addresses) is not int or self.mac_addresses not in range(1, 5):
+            raise ValueError("Expected one through four addresses per Mac")
+        self.last_alias = ContextVar("smg_selected_address", default=None)
         with socket.socket() as probe:
             probe.bind((LOOPBACK, 0))
             metrics_port = probe.getsockname()[1]
@@ -79,10 +86,11 @@ class SharedRouter:
         self.tasks = set()
         self.counters = dict(selected=0, stale=0, capacity_waits=0, constrained=0, errors=0,
                              actor=0, auxiliary=0, admission_seconds=0.)
+        self.counters.update({f"mac_address_{i}": 0 for i in range(self.mac_addresses)})
 
     def status(self):
         return dict(self.counters, pending=len(self.tickets), members=self.verified_members,
-                    registry_failed=self.registry_failed, registering=self.lock.locked(),
+                    registry_failed=self.registry_failed, registering=self.lock.locked(), mac_addresses=self.mac_addresses,
                     running=self.process is not None and self.process.returncode is None,
                     **{k: v for k, v in self.settings.items() if k.endswith("threshold")})
 
@@ -182,6 +190,7 @@ class SharedRouter:
             if (ticket is None or ticket.selected.done() or ticket.model != model
                     or data.get("model") != model or data.get("input_ids") != ticket.ids):
                 raise web.HTTPConflict()
+            ticket.address = adapter.name
             ticket.selected.set_result(worker)
             # Keep SMG's outstanding count until native generation settles.
             await ticket.complete.wait()
@@ -197,7 +206,8 @@ class SharedRouter:
         await runner.setup()
         try:
             await web.TCPSite(runner, LOOPBACK, 0).start()
-            return Adapter(worker, f"http://{LOOPBACK}:{runner.addresses[0][1]}", runner)
+            adapter = Adapter(worker, f"http://{LOOPBACK}:{runner.addresses[0][1]}", runner)
+            return adapter
         except BaseException:
             await runner.cleanup()
             raise
@@ -220,14 +230,23 @@ class SharedRouter:
                 raise
 
     async def _reconcile(self, workers):
-        wanted = {name: w for name, w in workers.items() if (w.accepting and not w.failed)
-                  or (w.reserved and name in self.adapters)}
-        removed = [a for name, a in self.adapters.items() if wanted.get(name) is not a.worker]
-        for adapter in removed:
+        # Addresses change the selector's view, never the lease owner. Keep
+        # all addresses until the last physical reservation has cleared.
+        wanted = {}
+        for name, worker in workers.items():
+            if not ((worker.accepting and not worker.failed) or (worker.reserved and name in self.adapters)):
+                continue
+            wanted[name] = worker
+            if self.mac_addresses > 1 and worker.ready.backend == "mac":
+                for i in range(1, self.mac_addresses):
+                    wanted[f"{name}#smg-{i}"] = worker  # '#' cannot appear in a physical worker ID.
+        removed = [key for key, a in self.adapters.items() if wanted.get(key) is not a.worker]
+        for key in removed:
+            adapter = self.adapters[key]
             response = await self.admin.delete("/workers/" + adapter.router_id)
             response.raise_for_status()
             await adapter.runner.cleanup()
-            del self.adapters[adapter.worker.worker_id]
+            del self.adapters[key]
         if removed:
             await self._wait_registry()
         added = False
@@ -235,6 +254,7 @@ class SharedRouter:
             if name in self.adapters:
                 continue
             adapter = await self._bind(worker)
+            adapter.name = name
             self.adapters[name] = adapter
             response = await self.admin.post("/workers", json={
                 "url": adapter.url, "model_id": worker.ready.version, "disable_health_check": True,
@@ -273,6 +293,10 @@ class SharedRouter:
             async with asyncio.timeout(15):
                 worker = await ticket.selected
             self.counters["selected"] += 1
+            self.last_alias.set(ticket.address)
+            if ticket.address and worker.ready.backend == "mac":
+                _, _, lane = ticket.address.partition("#smg-")
+                self.counters[f"mac_address_{lane or 0}"] += 1
             return worker, ticket.complete
         except BaseException:
             ticket.complete.set()

@@ -107,8 +107,8 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()["publication_id"], receipt["publication_id"])
 
-    async def turn(self, name, *, length=5, auxiliary=False, label="first"):
-        return await self.pool.generate([7]*length, {"max_new_tokens": 1}, routing_key=name,
+    async def turn(self, name, *, length=5, auxiliary=False, label="first", token=7):
+        return await self.pool.generate([token]*length, {"max_new_tokens": 1}, routing_key=name,
                                         request_id=f"dressage-{name}-{label}-0", auxiliary=auxiliary)
 
     async def test_authenticated_plan_and_no_individual_bypass(self):
@@ -309,3 +309,48 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "registry"):
             await self.turn("test")
         self.assertFalse(self.calls)
+
+    @unittest.skipUnless(HAS_ROUTER, "Requires pinned loopback SMG")
+    async def test_four_addresses_are_one_physical_owner_across_replacement(self):
+        await self.setup_pool(1, smg=True, addresses=4)
+        first = await self.commit(self.plan(sparks=False))
+        self.assertEqual(first["endpoints"], 4)
+        old = self.pool.workers["mac"]
+        self.assertTrue(all(a.worker is old for a in self.router.adapters.values()))
+        self.resume.clear()
+        turns = []
+        for i in range(8):
+            self.pool.register(f"s{i}", RolloutTarget(run=RUN, rollout_id=11))
+            turns.append(asyncio.create_task(self.turn(f"s{i}", length=1, token=10+i)))
+        try:
+            async with asyncio.timeout(5):
+                while self.router.counters["selected"] < 8:
+                    await asyncio.sleep(.01)
+            self.assertEqual((old.reserved, len(self.leases), len(self.calls)), (1, 1, 1))
+            self.assertEqual(sum(self.router.counters[f"mac_address_{i}"] for i in range(4)), 8)
+            self.assertTrue(all(self.router.counters[f"mac_address_{i}"] > 0 for i in range(4)))
+            draining = asyncio.create_task(self.drain(first, "mac"))
+            async with asyncio.timeout(3):
+                while old.accepting:
+                    await asyncio.sleep(.01)
+            self.assertFalse(draining.done())
+            self.resume.set()
+            await draining
+            self.assertFalse(self.leases or self.router.adapters)
+            second = await self.commit(self.plan(11))
+            self.assertEqual(second["endpoints"], 5)
+            self.assertIsNot(self.pool.workers["mac"], old)
+            self.assertTrue(all(a.worker is not old for a in self.router.adapters.values()))
+            await asyncio.gather(*turns)
+            self.assertEqual(sum(c[-1] == first["version"] for c in self.calls), 1)
+            self.assertEqual(sum(c[-1] == second["version"] for c in self.calls), 7)
+            for i in range(8):
+                result = await self.pool.drop(f"s{i}", finish=True)
+                self.assertEqual(len(result["turns"]), 1)
+            await self.drain(second, "mac", "cuda")
+            self.assertFalse(self.router.adapters or self.router.tickets or self.leases)
+        finally:
+            self.resume.set()
+            for task in turns:
+                task.cancel()
+            await asyncio.gather(*turns, return_exceptions=True)

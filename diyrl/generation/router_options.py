@@ -9,6 +9,8 @@ def add_options(parser):
                        help="Admit async disk workers as ready or open the planned set together after verification")
     group.add_argument("--hybrid-router", choices=("local", "smg"), default="local",
                        help="Use DIYRL's local selector (default) or one SGLang Router for disk sidecars")
+    group.add_argument("--smg-mac-addresses", type=int, choices=range(1, 5), default=1,
+                       help="SMG addresses sharing a single physical Mac controller, cache and slot budget")
     group.add_argument("--router-cache-threshold", type=float,
                        help="SMG prefix match fraction required to prefer locality (default 0.75)")
     group.add_argument("--router-balance-abs-threshold", type=int,
@@ -22,6 +24,8 @@ def add_options(parser):
 def resolve_options(args, *, disk_sidecar, hybrid=True, asynchronous=False, mac=False):
     if args.generation_admission == "joint" and not (asynchronous and hybrid and disk_sidecar and mac):
         raise ValueError("--generation-admission joint needs async disk-sidecar generation with a Mac")
+    if args.smg_mac_addresses != 1 and (args.hybrid_router != "smg" or not mac):
+        raise ValueError("--smg-mac-addresses requires --hybrid-router smg and participating Mac generation")
     if args.release_after_turn and not hybrid:
         raise ValueError("--release-after-turn requires colocated Spark generation")
     if args.hybrid_router == "local":
@@ -65,6 +69,8 @@ def proxy_arguments(args):
     flags = ["--release-after-turn"] if args.release_after_turn else []
     if args.generation_admission == "joint":
         flags.extend(["--generation-admission", "joint"])
+    if args.smg_mac_addresses != 1:
+        flags.extend(["--smg-mac-addresses", str(args.smg_mac_addresses)])
     if args.hybrid_router == "smg":
         flags.extend([
             "--hybrid-router", "smg", "--router-port", str(args.router_port),
