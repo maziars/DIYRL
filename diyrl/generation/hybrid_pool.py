@@ -21,7 +21,7 @@ from diyrl.profiles import PROFILES, QWEN3
 
 from . import router_options
 from .admission import Backend, Cohort, DrainRequest, Publication, PublicationGate, Worker, WorkerReady, _origin
-from .protocol import WorkerID
+from .protocol import WorkerID, validate_native_turn
 from .config import synchronous_rollouts, uses_spark_disk_workers
 from .lease_cleanup import ReleaseMetrics, release_lease
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, acquisition_id, policy_lag
@@ -538,7 +538,13 @@ class HybridRouterClient(GB10RouterClient):
                         client, input_ids, sampling_params, worker_url=endpoint,
                         routing_key=routing_key, request_id=request_id, **kwargs,
                     )
+                    if worker.ready.backend == "mac":
+                        validate_native_turn(reply.meta_info, request_id)
                     break
+                except (TypeError, ValueError, KeyError, IndexError, OverflowError) as exc:
+                    # A failed response conversion may follow successful sampling.
+                    # Never treat it as a connection failure or retry the request.
+                    raise httpx.DecodingError("Malformed native generation response") from exc
                 except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
                     if (attempt or not worker.accepting or episode.closing or episode.abort_requested
                             or monotonic() >= episode.deadline):
@@ -566,7 +572,7 @@ class HybridRouterClient(GB10RouterClient):
                 else:
                     self.release_metrics.inline_fallbacks += 1
                     if release is not None:
-                        logger.warning("Mismatched release receipt for worker=%s acquisition=%s; verifying DELETE",
+                        logger.warning("Verifying DELETE after mismatched receipt for worker=%s acquisition=%s",
                                        worker.worker_id, episode.acquisition)
             if auxiliary:
                 # Helpers are version checked but have no trained actor tokens.

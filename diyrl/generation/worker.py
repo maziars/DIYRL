@@ -23,7 +23,8 @@ from diyrl.mac_metrics import WORKER_FIELDS, sample_host
 from . import PROFILE_CONTEXT_LENGTH, mlx_capacity, mlx_snapshots
 from .cache_retention import ActivatedPolicyRetention
 from .mlx_reload import BUSY, MODEL_ASSETS, PLUGIN_NAME, POOL_WRITES_ENV, REJECTED
-from .protocol import CheckpointFile, Filename, Manifest, Version, file_identity, manifest_digest, validate_generation
+from .protocol import (CheckpointFile, Filename, Manifest, Version, file_identity, manifest_digest,
+                       validate_generation, validate_native_turn)
 from .qwen35_serving import PRODUCTION_PREFILL_BLOCK, cache_options, check_model, mlx_decode_width, token_budget
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, TrajectoryScheduler
 
@@ -468,13 +469,7 @@ class MacSGLang:
             )
             data = response.raise_for_status().json()
             validate_generation(data, len(payload["input_ids"]), version)
-            if self.qwen35_prefill_block is not None:
-                meta = data["meta_info"]
-                if meta.get("id") != payload["rid"]:
-                    raise ValueError("Native generation returned a different request ID")
-                finish = meta.get("finish_reason")
-                if not isinstance(finish, dict) or finish.get("type") not in ("stop", "length"):
-                    raise ValueError("Native generation did not finish normally")
+            validate_native_turn(data["meta_info"], payload.get("rid"), strict=self.qwen35_prefill_block is not None)
             return data
         except (httpx.HTTPError, KeyError, ValueError, TypeError, OverflowError) as exc:
             # A failure to acquire or open a connection cannot have allocated
@@ -602,7 +597,7 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
     async def release_status(session: TrajectoryID, response: Response) -> dict:
         response.headers["Cache-Control"] = "no-store"
         if (worker.activation.locked() or not worker.ready
-                or not worker.trajectories.confirmed_retired(session)):
+                or not worker.trajectories.confirmed_retired(session, worker.active.version)):
             raise HTTPException(409, "No confirmed release for this acquisition")
         return {"acquisition": session, "policy": worker.active.version, "state": "retired"}
 

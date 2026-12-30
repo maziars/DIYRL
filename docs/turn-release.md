@@ -8,7 +8,9 @@ The proxy and Studio controller can confirm a completed turn in its generation r
 2. The controller completes native sampling and validates the result. After leaving the scheduler's turn, it retires the acquisition before returning the result. It strips any engine-supplied `diyrl_release` and supplies its own receipt with acquisition ID, policy and request ID. No extra API call is needed on this path.
 3. The proxy verifies the native version and token scores, consumes the private receipt and returns the logical slot exactly once. Helpers follow the same rules and never add trained actor turns.
 4. If an older controller omits the receipt or it fails to match, the proxy keeps the reservation and uses the existing idempotent DELETE path. It also uses DELETE for cancellation or failures before a result. After transient failures, time remaining in the original 12-second budget can be used to query the authenticated `GET /trajectories/{acquisition}/release` endpoint over a fresh connection. Only an exact retired ID without a live lease on the same active policy confirms cleanup. An idle count, an unknown ID, a pending turn, or a tombstone cleared during reload cannot establish this.
-5. A missing generation response, mismatched native policy, or unverifiable token receipt remains a generation fault. Cleanup cannot erase such a fault. No recovery path resamples a turn or resets the policy gate.
+5. A missing generation response, mismatched native policy or request ID, abnormal finish, or unverifiable token receipt remains a generation fault. A failed single-turn acquisition also rejects a second attempt with a different request ID. Cleanup cannot erase such a fault. No recovery path resamples a turn or resets the policy gate.
+
+A DELETE that arrives before the PUT blocks that acquisition from ever opening on this policy. Only a lease actually held and retired by this worker can produce a positive status proof. The controller records its policy at retirement. A late duplicate DELETE after a reload cannot turn an old acquisition into proof for the new policy.
 
 ## Regression and monitoring
 

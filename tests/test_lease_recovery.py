@@ -558,3 +558,70 @@ class LeaseRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.paths("POST"), [])
         self.assertEqual(self.paths("DELETE"), self.paths("PUT"))
         self.assertEqual(self.worker.trajectories.occupied, 0)
+
+    async def test_unknown_delete_fences_put_without_proving_retirement(self):
+        url = "/trajectories/" + acquisition_id("never-acquired")
+        self.assertEqual((await self.api.delete(url)).status_code, 204)
+        self.assertEqual((await self.api.get(url + "/release")).status_code, 409)
+        target = dict(run=RUN, rollout_id=11, max_lag=0)
+        self.assertEqual((await self.api.put(url, json=target)).status_code, 409)
+
+    async def test_late_delete_after_activation_does_not_relabel_an_old_proof(self):
+        await self.turn()
+        url, = self.paths("PUT")
+        await self.release()
+        for _ in range(2):
+            self.assertEqual((await self.api.delete(url)).status_code, 204)
+            self.assertEqual((await self.api.get(url + "/release")).json()["policy"], OLD)
+        await self.publish_next()
+        self.assertEqual((await self.api.delete(url)).status_code, 204)
+        self.assertEqual((await self.api.get(url + "/release")).status_code, 409)
+        self.assertEqual(self.generated, [("first", OLD)])
+
+    async def test_failed_single_turn_cannot_be_resampled_with_new_request_id(self):
+        url = "/trajectories/" + acquisition_id("failed")
+        await self.api.put(url, json=dict(run=RUN, rollout_id=11, max_lag=0),
+                           headers={"X-DIYRL-Release-After-Turn": "1"})
+        sampled = AsyncMock(side_effect=HTTPException(502, "lost native reply"))
+        with patch.object(self.worker, "_generate", sampled):
+            for rid, expected in (("first", 502), ("first", 409), ("second", 409)):
+                response = await self.api.post(url + "/generate", json={"rid": rid, "input_ids": [3]})
+                self.assertEqual(response.status_code, expected)
+        sampled.assert_awaited_once()
+        self.assertEqual((await self.api.get(url + "/release")).status_code, 409)
+        self.assertEqual((await self.api.delete(url)).status_code, 204)
+
+    async def test_dense_native_contradictions_cannot_issue_a_release_receipt(self):
+        for i, changed in enumerate((dict(id="different"), dict(finish_reason={"type": "abort"}))):
+            url = "/trajectories/" + acquisition_id(f"turn{i}")
+            target = dict(run=RUN, rollout_id=11, max_lag=0)
+            (await self.api.put(url, json=target, headers={"X-DIYRL-Release-After-Turn": "1"})).raise_for_status()
+            meta = {"id": "first", "finish_reason": {"type": "stop"}, "weight_version": OLD,
+                    "prompt_tokens": 1, "output_token_logprobs": [[-0.25, 10, None]], **changed}
+            bad = httpx.Response(200, request=httpx.Request("POST", ORIGIN),
+                                 json={"output_ids": [10], "meta_info": meta})
+            with patch.object(self.worker.http, "post", return_value=bad), self.subTest(changed=changed):
+                response = await self.api.post(url + "/generate", json={"rid": "first", "input_ids": [3]})
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual((await self.api.get(url + "/release")).status_code, 409)
+            self.assertEqual((await self.api.delete(url)).status_code, 204)
+
+    async def test_malformed_controller_reply_cannot_be_cleared_by_cleanup(self):
+        self.pool.release_after_turn = True
+
+        async def malformed(request):
+            response = await self.transport.handle_async_request(request)
+            if request.method == "POST":
+                await response.aread()
+                data = response.json()
+                data["meta_info"]["input_token_logprobs"] = 0.125
+                return httpx.Response(200, request=request, json=data)
+            return response
+        self.fault = malformed
+        with self.assertRaises(httpx.DecodingError):
+            await self.turn()
+        with self.assertRaises(HTTPException) as blocked:
+            await self.drain()
+        self.assertEqual(blocked.exception.status_code, 503)
+        self.assertEqual(self.generated, [("first", OLD)])
+        self.assertEqual(self.pool.release_metrics.inline_confirmed, 0)

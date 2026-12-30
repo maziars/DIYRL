@@ -74,3 +74,17 @@ def validate_generation(data: dict, prompt_length: int, expected_version: str | 
     ):
         raise ValueError("SGLang must return one finite logprob per sampled token ID in order")
     return version
+
+
+def validate_native_turn(meta: dict, rid: str | None, *, strict: bool = False) -> None:
+    """Reject contradictory identity and finish information, even on legacy workers."""
+    if (strict or (rid is not None and "id" in meta)) and meta.get("id") != rid:
+        raise ValueError("Native generation returned a different request ID")
+    if strict or "finish_reason" in meta:
+        finish = meta.get("finish_reason")
+        if isinstance(finish, dict):
+            finish = finish.get("type")
+        elif strict:
+            raise ValueError("Native generation omitted the structured finish reason")
+        if finish not in ("stop", "length"):
+            raise ValueError("Native generation did not finish normally")

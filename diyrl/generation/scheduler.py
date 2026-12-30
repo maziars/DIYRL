@@ -57,7 +57,9 @@ class TrajectoryScheduler:
         self.slots = slots
         self.timeout = timeout
         self._leases: dict[str, Lease] = {}
-        self._retired: set[str] = set()
+        # None is an out-of-order DELETE fence. Only a retired lease can
+        # supply evidence that an acquisition belonged to a particular policy.
+        self._retired: dict[str, str | None] = {}
         self._changed = asyncio.Event()
 
     def policy_activated(self) -> None:
@@ -67,17 +69,12 @@ class TrajectoryScheduler:
             raise RuntimeError("Cannot change policy with outstanding leases")
         self._retired.clear()
 
-    def _retire(self, session: str) -> None:
-        # Only hybrid acquisitions are single use. Legacy session IDs may
-        # be reopened after release.
-        if _ACQUISITION.match(session):
-            self._retired.add(session)
-
     def _reap(self) -> None:
         now = monotonic()
         for session, lease in list(self._leases.items()):
             if lease.request_id is None and (lease.released or now >= lease.deadline):
-                self._retire(session)
+                if _ACQUISITION.match(session):
+                    self._retired[session] = lease.version
                 del self._leases[session]
                 self._changed.set()
 
@@ -117,14 +114,15 @@ class TrajectoryScheduler:
         lease = self._leases.get(session)
         return bool(lease and lease.single_turn and lease.request_id is None and self.release(session))
 
-    def confirmed_retired(self, session: str) -> bool:
+    def confirmed_retired(self, session: str, policy: str) -> bool:
         # A pending DELETE can retire an ID while its last native request still runs.
         # Unknown IDs (including after a process restart) are never positive evidence.
-        return session in self._retired and session not in self._leases
+        return self._retired.get(session) == policy and session not in self._leases
 
     def release(self, session: str) -> bool:
         # DELETE can overtake a timed-out PUT, even if no slot exists yet.
-        self._retire(session)
+        if _ACQUISITION.match(session):
+            self._retired.setdefault(session, None)
         if lease := self._leases.get(session):
             lease.released = True
             self._reap()
@@ -138,7 +136,7 @@ class TrajectoryScheduler:
         if lease.request_id is not None:
             raise HTTPException(409, "Trajectory already has a generation request")
         if _ACQUISITION.match(session):
-            if request_id in lease.dispatched:
+            if request_id in lease.dispatched or (lease.single_turn and lease.dispatched):
                 raise HTTPException(409, "Generation request was already dispatched")
             lease.dispatched.add(request_id)
         lease.request_id = request_id
