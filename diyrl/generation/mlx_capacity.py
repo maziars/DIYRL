@@ -4,7 +4,7 @@ import asyncio
 import json
 import subprocess
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -33,10 +33,57 @@ def validate_cap(limit: int, context: int) -> None:
         raise ValueError("The automatic KV cap cannot fit one full context and its rounded private buffer")
 
 
+def gib_bytes(value: str | float, option: str) -> int:
+    """Match the pinned MLX runner's binary GiB conversion for the recycle limit."""
+    try:
+        amount = float(value)
+    except (ValueError, OverflowError, TypeError) as exc:
+        raise ValueError(f"{option} must be a finite number of GiB") from exc
+    if isinstance(value, bool) or not 0 <= amount * _GIB < 2**63:
+        raise ValueError(f"{option} must be finite, nonnegative and fit in a signed byte count")
+    return int(amount * _GIB)
+
+
+@dataclass(frozen=True)
+class MemoryBudget:
+    """Opt in to a single total-memory preflight for an explicit KV pair, in bytes."""
+
+    reserve: int = 24 * _GIB
+    limit: int | None = None
+
+    @classmethod
+    def from_gib(cls, reserve: float | None, limit: float | None):
+        return cls(reserve=cls.reserve if reserve is None else gib_bytes(reserve, "--kv-reserve-gib"),
+                   limit=None if limit is None else gib_bytes(limit, "--kv-budget-gib"))
+
+    def __post_init__(self):
+        if type(self.reserve) is not int or self.reserve < 0:
+            raise ValueError("The memory reserve must be a nonnegative byte count")
+        if self.limit is not None and (type(self.limit) is not int or self.limit <= 0):
+            raise ValueError("The memory budget must be a positive byte count")
+
+
+@dataclass(frozen=True)
+class MemoryEstimate:
+    available_bytes: int
+    metal_bytes: int
+    limit_bytes: int | None
+    usable_bytes: int
+    weight_copies_bytes: int
+    recurrent_bytes: int
+    recycle_bytes: int
+    shared_bytes: int
+    private_bytes: int
+    transient_bytes: int
+    reserve_bytes: int
+    required_bytes: int
+
+
 @dataclass(frozen=True)
 class Capacity:
     shared: int
     private: int
+    estimate: MemoryEstimate | None = field(default=None, compare=False, repr=False)
 
     def validate(self, context: int, slots: int) -> None:
         if type(self.shared) is not int or self.shared % 512 or not context <= self.shared <= context * slots:
@@ -51,16 +98,43 @@ class Capacity:
 
 
 def plan(*, available: int, metal: int, weights: int, recycle: int, context: int, slots: int,
-         recurrent_slots: int | None = None, requested: Capacity | None = None) -> Capacity:
+         recurrent_slots: int | None = None, requested: Capacity | None = None,
+         memory_budget: MemoryBudget | None = None) -> Capacity:
     """Plan once at startup. The default keeps a quarter free. Explicit pools must pass preflight."""
-    if min(available, metal, weights, context, slots) <= 0 or recycle < 0:
+    if (any(type(x) is not int or x <= 0 for x in (available, metal, weights, context, slots))
+            or type(recycle) is not int or recycle < 0):
         raise ValueError("Invalid MLX memory or model size")
     # Reserve two model copies, every shared snapshot, and one live state per request.
     snapshots = slots * 4 if recurrent_slots is None else recurrent_slots
-    if snapshots < slots * 4:
+    if type(snapshots) is not int or snapshots < slots * 4:
         raise ValueError("MLX requires at least four recurrent slots per request")
     budget = min(available, metal)
-    fixed = 2 * weights + recycle + (slots + snapshots) * _STATE_BYTES
+    recurrent = (slots + snapshots) * _STATE_BYTES
+    fixed = 2 * weights + recycle + recurrent
+    if requested is not None:
+        requested.validate(context, slots)
+    if memory_budget is not None:
+        if requested is None:
+            raise ValueError("A combined memory budget requires explicit shared and private KV pools")
+        if memory_budget.limit is not None:
+            budget = min(budget, memory_budget.limit)
+        # The write barrier bounds pending pool operations. Allow two private-sized
+        # transients for cache growth and copy work, even for a small shared pool.
+        shared_bytes = requested.shared * _KV_BYTES
+        private_bytes = requested.private * _KV_BYTES
+        needed = fixed + shared_bytes + 3 * private_bytes + memory_budget.reserve
+        estimate = MemoryEstimate(
+            available_bytes=available, metal_bytes=metal, limit_bytes=memory_budget.limit, usable_bytes=budget,
+            weight_copies_bytes=2 * weights, recurrent_bytes=recurrent, recycle_bytes=recycle,
+            shared_bytes=shared_bytes, private_bytes=private_bytes, transient_bytes=2 * private_bytes,
+            reserve_bytes=memory_budget.reserve, required_bytes=needed,
+        )
+        if needed > budget:
+            raise ValueError(f"Insufficient MLX memory (shortfall_bytes={needed - budget}) {estimate}")
+        return replace(requested, estimate=estimate)
+
+    # Preserve the original automatic and conservative explicit plans unless a
+    # caller supplies a combined budget or reserve.
     remaining = budget * 3 // 4 - fixed
     # Shared KV, private KV, transient radix writes and contiguous-cache growth.
     positions = remaining // (4 * _KV_BYTES)
@@ -70,7 +144,6 @@ def plan(*, available: int, metal: int, weights: int, recycle: int, context: int
     automatic = Capacity(shared, min(positions, slots * private_tokens(context)))
     if requested is None:
         return automatic
-    requested.validate(context, slots)
     if requested.private > automatic.private:
         raise ValueError("Requested private KV exceeds the automatic admission budget")
     if requested.shared > automatic.shared:
@@ -84,7 +157,8 @@ def plan(*, available: int, metal: int, weights: int, recycle: int, context: int
 
 
 def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str,
-            recurrent_slots: int | None = None, *, requested: Capacity | None = None) -> Capacity:
+            recurrent_slots: int | None = None, *, requested: Capacity | None = None,
+            memory_budget: MemoryBudget | None = None) -> Capacity:
     """Query Metal in the serving environment, which may differ from the controller's environment."""
     config = json.loads((path / "config.json").read_text())
     text = config.get("text_config", config)
@@ -92,13 +166,14 @@ def profile(python: Path, path: Path, context: int, slots: int, recycle_gib: str
         "layer_types" in text and text["layer_types"] != (["linear_attention"] * 3 + ["full_attention"]) * 8
     ):
         raise ValueError("Automatic MLX sizing requires the Qwen3.5-4B cache layout")
+    recycle = gib_bytes(recycle_gib, "SGLANG_MLX_CACHE_LIMIT_GB")
     query = ("import mlx.core as mx, psutil; "
              "print(psutil.virtual_memory().available, mx.device_info()['max_recommended_working_set_size'])")
     available, metal = map(int, subprocess.check_output([str(python), "-c", query], text=True, timeout=15).split())
     weights = sum(p.stat().st_size for p in path.glob("*.safetensors"))
-    return plan(available=available, metal=metal, weights=weights, recycle=int(float(recycle_gib) * _GIB),
+    return plan(available=available, metal=metal, weights=weights, recycle=recycle,
                 context=context, slots=slots,
-                recurrent_slots=recurrent_slots, requested=requested)
+                recurrent_slots=recurrent_slots, requested=requested, memory_budget=memory_budget)
 
 
 class Admission:

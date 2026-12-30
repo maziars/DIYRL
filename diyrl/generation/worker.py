@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
 import hashlib
 import hmac
 import logging
@@ -109,6 +110,7 @@ class MacSGLang:
         qwen35_prefill_block: int | None = None, recurrent_slots: int | None = None,
         finish_pool_writes: bool = False, auto_kv_token_cap: int | None = None,
         shared_kv_tokens: int | None = None, private_kv_tokens: int | None = None,
+        kv_reserve_gib: float | None = None, kv_budget_gib: float | None = None,
     ):
         self.cache = cache
         self.python = python
@@ -131,6 +133,11 @@ class MacSGLang:
                 raise ValueError("Explicit pools require --finish-pool-writes and auto admission without another cap")
             self.requested_capacity = mlx_capacity.Capacity(shared_kv_tokens, private_kv_tokens)
             self.requested_capacity.validate(context_length, slots)
+        self.memory_budget = None
+        if kv_budget_gib is not None or kv_reserve_gib is not None:
+            if self.requested_capacity is None:
+                raise ValueError("The total budget and reserve require --shared-kv-tokens and --private-kv-tokens")
+            self.memory_budget = mlx_capacity.MemoryBudget.from_gib(kv_reserve_gib, kv_budget_gib)
         self.auto_kv_token_cap = auto_kv_token_cap
         self.finish_pool_writes = finish_pool_writes
         self.recurrent_slots = recurrent_slots
@@ -200,11 +207,13 @@ class MacSGLang:
             if self.max_total_tokens is None:
                 capacity = await asyncio.to_thread(
                     mlx_capacity.profile, self.python, path, manifest.context_length, self.slots, recycle, self.recurrent_slots,
-                    requested=self.requested_capacity,
+                    requested=self.requested_capacity, memory_budget=self.memory_budget,
                 )
                 if self.auto_kv_token_cap is not None:
                     capacity = capacity.capped(self.auto_kv_token_cap, manifest.context_length)
                 self.capacity = capacity
+                if capacity.estimate is not None:
+                    logger.info("MLX startup memory plan %s", asdict(capacity.estimate))
                 budget = capacity.shared
                 logger.info("MLX token budgets for %d slots: %s", self.slots, capacity)
         elif not self.prefix_cache:
@@ -532,6 +541,8 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
         return {
             "worker_id": socket.gethostname(), "activation_epoch": worker.activation_epoch,
             "activating": worker.activation.locked(),
+            "startup_memory": (asdict(worker.capacity.estimate)
+                               if ready and worker.capacity and worker.capacity.estimate else None),
             **{key: worker.native_profile.get(key) if ready else None
                for key in ("qwen35_prefill_block", "decode_width", "max_input_tokens", "max_context_tokens",
                            "max_total_tokens", "active_token_budget", "recurrent_slots", "reclaim_snapshots",
@@ -639,6 +650,10 @@ def main() -> None:
     parser.add_argument("--qwen35-prefill-block", type=int, help="Enable the patched Qwen3.5 hybrid prefix cache at this block size")
     parser.add_argument("--shared-kv-tokens", type=int, help="Exact Qwen3.5 shared KV positions, with private budget")
     parser.add_argument("--private-kv-tokens", type=int, help="Exact aggregate private reservation positions")
+    parser.add_argument("--kv-reserve-gib", type=float,
+                        help="Reserve GiB beyond an explicit pair of KV pools, selecting the combined memory check")
+    parser.add_argument("--kv-budget-gib", type=float,
+                        help="Ceiling in GiB on the whole explicit plan including reserve (default reserve 24 GiB)")
     parser.add_argument("--auto-kv-token-cap", type=int,
                         help="Upper bound in positions for each automatic Qwen3.5 shared and private KV budget")
     parser.add_argument("--max-total-tokens", type=token_budget,
@@ -662,7 +677,12 @@ def main() -> None:
         recurrent_slots=args.recurrent_slots, finish_pool_writes=args.finish_pool_writes,
         auto_kv_token_cap=args.auto_kv_token_cap,
         shared_kv_tokens=args.shared_kv_tokens, private_kv_tokens=args.private_kv_tokens,
+        kv_budget_gib=args.kv_budget_gib, kv_reserve_gib=args.kv_reserve_gib,
     )
+    if worker.memory_budget is not None and not logger.isEnabledFor(logging.INFO):
+        logger.addHandler(logging.StreamHandler())
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
     uvicorn.run(create_app(worker, args.token_file.expanduser().read_text().strip()), host=args.host, port=args.port)
 
 

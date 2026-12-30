@@ -98,7 +98,7 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             (Path(root) / manifest.version).mkdir()
             launch = AsyncMock(side_effect=OSError("stop before launch"))
             with (patch("diyrl.generation.worker.check_model"),
-                  patch("diyrl.generation.mlx_capacity.profile", side_effect=lambda *a, requested: requested),
+                  patch("diyrl.generation.mlx_capacity.profile", side_effect=lambda *a, requested, memory_budget: requested),
                   patch("asyncio.create_subprocess_exec", launch)):
                 with self.assertRaisesRegex(OSError, "stop before launch"):
                     await worker._start(manifest)
