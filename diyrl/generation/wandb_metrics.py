@@ -96,6 +96,7 @@ def phase_metrics(event):
         cleanup = event.get("result", event).get("lease_cleanup", {})
         values.update(_numbers(f"{prefix}/lease_cleanup", cleanup, (
             "retries", "recovered", "unresolved", "pending", "peak_pending", "loop_lag_max_seconds",
+            "inline_confirmed", "inline_fallbacks", "reconciled",
         )))
     if phase in ("cohort_publish", "spark_process_release", "spark_cache_release"):
         if studio := event.get("studio"):

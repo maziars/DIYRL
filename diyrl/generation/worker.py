@@ -427,7 +427,15 @@ class MacSGLang:
         if not isinstance(request_id, str) or not request_id:
             raise HTTPException(422, "Leased generation requires a request ID")
         with self.trajectories.turn(session, request_id) as version:
-            return await self._generate(version, payload)
+            data = await self._generate(version, payload)
+        # Only the authenticated controller can issue a release receipt. Do not
+        # forward a native extension in this namespace. No await between leaving
+        # the turn, freeing its physical slot and binding the receipt.
+        meta = data["meta_info"]
+        meta.pop("diyrl_release", None)
+        if self.trajectories.finish_single_turn(session):
+            meta["diyrl_release"] = {"acquisition": session, "policy": version, "rid": request_id}
+        return data
 
     async def _generate(self, version: str, payload: dict) -> dict:
         self._require_policy(version)
@@ -583,11 +591,20 @@ def create_app(worker: MacSGLang, token: str) -> FastAPI:
         await worker.abort(version, body)
 
     @app.put("/trajectories/{session}")
-    async def acquire(session: TrajectoryID, target: RolloutTarget) -> dict:
+    async def acquire(session: TrajectoryID, target: RolloutTarget,
+                      single_turn: bool = Header(False, alias="X-DIYRL-Release-After-Turn")) -> dict:
         if not worker.activation.locked() and not worker.ready:
             raise HTTPException(409, "There is no verified policy on the worker")
         available = worker.active.version if worker.ready and not worker.activation.locked() else None
-        return {"version": worker.trajectories.acquire(session, target, available)}
+        return {"version": worker.trajectories.acquire(session, target, available, single_turn=single_turn)}
+
+    @app.get("/trajectories/{session}/release")
+    async def release_status(session: TrajectoryID, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        if (worker.activation.locked() or not worker.ready
+                or not worker.trajectories.confirmed_retired(session)):
+            raise HTTPException(409, "No confirmed release for this acquisition")
+        return {"acquisition": session, "policy": worker.active.version, "state": "retired"}
 
     @app.delete("/trajectories/{session}", status_code=204)
     async def release(session: TrajectoryID) -> Response:

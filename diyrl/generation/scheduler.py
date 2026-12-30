@@ -47,6 +47,7 @@ class Lease:
     request_id: str | None = None
     released: bool = False
     dispatched: set[str] = field(default_factory=set)
+    single_turn: bool = False
 
 
 class TrajectoryScheduler:
@@ -85,14 +86,18 @@ class TrajectoryScheduler:
         self._reap()
         return len(self._leases)
 
-    def acquire(self, session: str, target: RolloutTarget, available_policy: str | None) -> str:
+    def acquire(self, session: str, target: RolloutTarget, available_policy: str | None, *,
+                single_turn: bool = False) -> str:
         self._reap()
+        if single_turn and not _ACQUISITION.match(session):
+            raise HTTPException(409, "Single-turn release requires a physical acquisition")
         if _ACQUISITION.match(session) and target.max_lag != 0:
             raise HTTPException(409, "Physical acquisitions require an exact policy")
         if session in self._retired:
             raise HTTPException(409, "This acquisition has already been released")
         if lease := self._leases.get(session):
-            if lease.target != target or lease.released or monotonic() >= lease.deadline:
+            if (lease.target != target or lease.single_turn != single_turn
+                    or lease.released or monotonic() >= lease.deadline):
                 raise HTTPException(409, "Conflicting trajectory lease")
             return lease.version
         if available_policy is None:
@@ -103,8 +108,19 @@ class TrajectoryScheduler:
             raise HTTPException(409, str(exc)) from exc
         if len(self._leases) >= self.slots:
             raise HTTPException(429, "All trajectory slots are occupied")
-        self._leases[session] = Lease(target, available_policy, monotonic() + self.timeout)
+        self._leases[session] = Lease(target, available_policy, monotonic() + self.timeout,
+                                      single_turn=single_turn)
         return available_policy
+
+    def finish_single_turn(self, session: str) -> bool:
+        """Called immediately after turn() exits, before returning a successful response."""
+        lease = self._leases.get(session)
+        return bool(lease and lease.single_turn and lease.request_id is None and self.release(session))
+
+    def confirmed_retired(self, session: str) -> bool:
+        # A pending DELETE can retire an ID while its last native request still runs.
+        # Unknown IDs (including after a process restart) are never positive evidence.
+        return session in self._retired and session not in self._leases
 
     def release(self, session: str) -> bool:
         # DELETE can overtake a timed-out PUT, even if no slot exists yet.

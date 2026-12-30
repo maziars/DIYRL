@@ -150,6 +150,153 @@ class LeaseRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([turn["output_logprobs"] for turn in turns], [[-0.25], [-0.25]])
         self.assertEqual(self.generated, [("first", OLD), ("second", NEW)])
 
+    async def test_single_turn_actor_and_helper_return_receipts_without_delete(self):
+        self.pool.release_after_turn = True
+        reply = await self.turn()
+        self.assertNotIn("diyrl_release", reply.meta_info)
+        self.assertEqual(reply.output_token_logprobs, [-0.25])
+        self.assertEqual(self.worker.trajectories.occupied, 0)
+        self.assertEqual(self.status()["active_trajectories"], 0)
+        await self.pool.generate([3], {}, routing_key="episode", request_id="helper",
+                                 auxiliary=True, logprob_start_len=-1)
+        self.assertEqual(self.paths("DELETE"), [])
+        self.assertEqual(self.pool.status()["lease_cleanup"]["inline_confirmed"], 2)
+        self.assertEqual(len(self.pool.episodes["episode"].turns), 1)
+        self.assertEqual((await self.publish_next())["version"], NEW)
+        self.pool.open_worker("studio", self.ready.model_copy(update={"version": NEW, "native_version": NEW}))
+        await self.turn("second")
+        self.assertEqual(len(set(self.paths("PUT"))), 3)
+        self.assertEqual(self.paths("DELETE"), [])
+        self.assertEqual(self.generated, [("first", OLD), ("helper", OLD), ("second", NEW)])
+        self.assertEqual([t["version"] for t in (await self.pool.drop("episode", finish=True))["turns"]],
+                         [OLD, NEW])
+
+    async def test_lost_all_three_delete_responses_reconciles_and_allows_next_policy(self):
+        # Reproduce the incident even if the optional inline receipt was stripped.
+        self.pool.release_after_turn = True
+        async def lost(request):
+            if request.method == "PUT":
+                del request.headers["X-DIYRL-Release-After-Turn"]
+            res = await self.transport.handle_async_request(request)
+            if request.method == "DELETE":
+                await res.aread()
+                self.assertEqual(res.status_code, 204)
+                raise httpx.ReadTimeout("lost acknowledgement", request=request)
+            return res
+        self.fault = lost
+        await self.turn()
+        receipt = await self.publish_next()
+        self.assertEqual(receipt["version"], NEW)
+        lease, = self.paths("PUT")
+        self.assertEqual(self.paths("GET"), [lease + "/release"])
+        self.assertEqual(self.paths("DELETE"), [lease] * 3)
+        self.assertEqual(self.worker.trajectories.occupied, 0)
+        self.assertFalse(self.status()["failed"])
+        m = self.pool.status()["lease_cleanup"]
+        self.assertEqual((m["inline_fallbacks"], m["reconciled"], m["unresolved"]), (1, 1, 0))
+        self.assertEqual(self.generated, [("first", OLD)])
+        self.assertEqual((await self.api.get(lease + "/release")).status_code, 409)
+
+    async def test_busy_policy_drain_waits_for_all_inline_receipts_including_helpers(self):
+        await self.drain()
+        self.pool.release_after_turn = True
+        self.worker.slots = self.worker.trajectories.slots = 64
+        self.pool.open_worker("studio", self.ready.model_copy(update={"slots": 64}))
+        arrived, proceed = asyncio.Event(), asyncio.Event()
+        count = 0
+
+        async def hold_replies(request):
+            nonlocal count
+            response = await self.transport.handle_async_request(request)
+            if request.method == "POST":
+                count += 1
+                if count == 64:
+                    arrived.set()
+                await proceed.wait()
+            return response
+
+        self.fault = hold_replies
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            for i in range(64):
+                self.pool.register(f"session-{i}", TARGET)
+                group.create_task(self.pool.generate([3], {}, routing_key=f"session-{i}",
+                                                      request_id=f"rid-{i}", auxiliary=bool(i % 2),
+                                                      logprob_start_len=-1))
+            await arrived.wait()
+            draining = group.create_task(self.drain())
+            await asyncio.sleep(0)
+            self.assertFalse(draining.done())
+            self.assertEqual(self.status()["active_trajectories"], 64)
+            self.assertEqual(self.worker.trajectories.occupied, 0)
+            proceed.set()
+        self.assertEqual(draining.result()["lease_cleanup"]["inline_confirmed"], 64)
+        self.assertEqual(self.status()["active_trajectories"], 0)
+        self.assertEqual(self.paths("DELETE"), [])
+        self.assertEqual(len(set(self.generated)), 64)
+        self.assertEqual(len(self.generated), 64)
+        self.assertEqual(sum(len(ep.turns) for ep in self.pool.episodes.values()), 32)
+
+    async def test_stale_inline_receipt_keeps_reservation_until_confirmed_delete(self):
+        self.pool.release_after_turn = True
+        entered, allow = asyncio.Event(), asyncio.Event()
+
+        async def corrupt(request):
+            if request.method == "DELETE":
+                entered.set()
+                await asyncio.wait_for(allow.wait(), 2)
+            res = await self.transport.handle_async_request(request)
+            if request.method == "POST":
+                await res.aread()
+                data = res.json()
+                data["meta_info"]["diyrl_release"]["rid"] = "earlier"
+                return httpx.Response(200, json=data)
+            return res
+        self.fault = corrupt
+        await self.turn()
+        await asyncio.wait_for(entered.wait(), 2)
+        draining = asyncio.create_task(self.drain())
+        await asyncio.sleep(0)
+        self.assertEqual(self.status()["active_trajectories"], 1)
+        self.assertFalse(draining.done())
+        allow.set()
+        await draining
+        self.assertEqual(self.status()["active_trajectories"], 0)
+        self.assertEqual(self.generated, [("first", OLD)])
+
+    async def test_retired_proof_requires_auth_and_no_inflight_turn(self):
+        lease = acquisition_id("example")
+        url = "/trajectories/" + lease
+        target = RolloutTarget(run=RUN, rollout_id=11, max_lag=0).model_dump()
+        header = {"X-DIYRL-Release-After-Turn": "1"}
+        self.assertEqual((await self.api.put("/trajectories/plain", json=target, headers=header)).status_code, 409)
+        self.assertEqual((await self.api.get(url + "/release")).status_code, 409)
+        for _ in range(2):
+            self.assertEqual((await self.api.put(url, json=target, headers=header)).status_code, 200)
+        self.assertEqual((await self.api.put(url, json=target)).status_code, 409)
+        with self.worker.trajectories.turn(lease, "a"):
+            self.assertEqual((await self.api.delete(url)).status_code, 202)
+            self.assertEqual((await self.api.get(url + "/release")).status_code, 409)
+        self.assertEqual((await self.api.get(url + "/release", headers={"Authorization": ""})).status_code, 401)
+        status = await self.api.get(url + "/release")
+        self.assertEqual(status.json(), {"acquisition": lease, "policy": OLD, "state": "retired"})
+        self.assertEqual(status.headers["Cache-Control"], "no-store")
+
+    async def test_unverified_reconciliation_cannot_reopen_worker(self):
+        await self.turn()
+        async def wrong_version(request):
+            if request.method == "GET":
+                return httpx.Response(200, json={"acquisition": self.paths("PUT")[0].split("/")[-1],
+                                                 "state": "retired", "policy": NEW})
+            raise httpx.ReadTimeout("no DELETE acknowledged", request=request)
+        self.fault = wrong_version
+        with self.assertRaises(HTTPException) as failed:
+            await self.drain()
+        self.assertIn("ReceiptMismatch", failed.exception.detail)
+        self.assertTrue(self.status()["failed"])
+        self.assertEqual(self.status()["active_trajectories"], 1)
+        self.assertEqual(self.worker.trajectories.occupied, 1)
+        self.assertEqual(self.generated, [("first", OLD)])
+
     async def test_lost_delete_ack_then_same_session_reacquisition_and_old_duplicates(self):
         await self.turn()
         applied, allow = asyncio.Event(), asyncio.Event()

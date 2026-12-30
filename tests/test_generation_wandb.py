@@ -107,7 +107,8 @@ class GenerationWandBTest(unittest.TestCase):
 
     def test_drain_reports_only_numeric_lease_metrics_for_both_schedules(self):
         cleanup = {"retries": 2, "recovered": 1, "unresolved": 0, "pending": 0,
-                   "peak_pending": 3, "loop_lag_max_seconds": 5.2}
+                   "peak_pending": 3, "loop_lag_max_seconds": 5.2,
+                   "inline_confirmed": 16, "inline_fallbacks": 2, "reconciled": 1}
         payload = {"lease_cleanup": {**cleanup, "session": "private", "request_id": 123}}
         for phase, fields in (("cohort_drain", payload), ("mac_pool_drain", {"result": payload})):
             row = phase_metrics({"phase": phase, "rollout_id": 12, **fields})

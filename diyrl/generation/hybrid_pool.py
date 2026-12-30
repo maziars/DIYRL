@@ -423,12 +423,13 @@ class HybridRouterClient(GB10RouterClient):
                             endpoint = f"{self.mac_origin}/trajectories/{episode.acquisition}"
                             run, step = worker.ready.version.split("-")
                             payload = RolloutTarget(run=run, rollout_id=int(step), max_lag=0).model_dump()
+                            headers = {"X-DIYRL-Release-After-Turn": "1"} if self.release_after_turn else {}
                             try:
-                                response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
+                                response = await self.worker_api.http.put(endpoint, json=payload, headers=headers, timeout=5)
                             except httpx.TransportError:
                                 if episode.abort_requested or episode.closing or monotonic() >= episode.deadline:
                                     raise
-                                response = await self.worker_api.http.put(endpoint, json=payload, timeout=5)
+                                response = await self.worker_api.http.put(endpoint, json=payload, headers=headers, timeout=5)
                             if response.status_code in {429, 503}:
                                 excluded.add((worker.worker_id, worker.ready.version))
                                 self._finish_selection(episode)
@@ -552,6 +553,21 @@ class HybridRouterClient(GB10RouterClient):
             reply.meta_info["weight_version"] = ready.version
             reply.output_versions = [ready.version] * len(reply.output_ids)
             episode.last_served_version = ready.version
+            # The controller has finished the physical turn before returning
+            # its sampled result. Never count a missing or mismatched receipt
+            # as free capacity. The existing finally path will DELETE instead.
+            release = reply.meta_info.pop("diyrl_release", None)
+            if self.release_after_turn and ready.backend == "mac":
+                if release == {"acquisition": episode.acquisition, "policy": ready.version, "rid": request_id}:
+                    self.release_metrics.inline_confirmed += 1
+                    worker.reserved -= 1
+                    episode.worker = None
+                    episode.acquisition = None
+                else:
+                    self.release_metrics.inline_fallbacks += 1
+                    if release is not None:
+                        logger.warning("Mismatched release receipt for worker=%s acquisition=%s; verifying DELETE",
+                                       worker.worker_id, episode.acquisition)
             if auxiliary:
                 # Helpers are version checked but have no trained actor tokens.
                 return reply

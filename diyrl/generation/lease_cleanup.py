@@ -24,13 +24,32 @@ class ReleaseMetrics:
     pending: int = 0
     peak_pending: int = 0
     loop_lag_max_seconds: float = 0.0
+    inline_confirmed: int = 0
+    inline_fallbacks: int = 0
+    reconciled: int = 0
+
+
+async def _reconcile(http, endpoint, acquisition, policy, remaining):
+    """Read the worker's exact retired ID. Neither a missing lease nor an idle count suffices."""
+    if remaining <= 0:
+        return "DeadlineExceeded"
+    try:
+        async with asyncio.timeout(remaining):
+            reply = await http.get(f"{endpoint}/release", timeout=remaining)
+        if reply.status_code != 200:
+            return f"HTTP-{reply.status_code}"
+        if reply.json() == {"acquisition": acquisition, "policy": policy, "state": "retired"}:
+            return "confirmed"
+        return "ReceiptMismatch"
+    except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+        return type(exc).__name__
 
 
 async def release_lease(
     http: httpx.AsyncClient, retry_http: httpx.AsyncClient, metrics: ReleaseMetrics, *,
     origin: str, worker: str, session: str, acquisition: str, policy: str, scheduled: float,
 ) -> str | None:
-    """Return a sanitized terminal cause, or None only after a confirmed DELETE."""
+    """Return a sanitized terminal cause, or None only after verified retirement."""
     endpoint = f"{origin}/trajectories/{acquisition}"
     identity = f"worker={worker} session={session} acquisition={acquisition} policy={policy}"
     loop = asyncio.get_running_loop()
@@ -78,6 +97,16 @@ async def release_lease(
                       f"result={result} first={first_error}")
             backoff = 0.05 * attempt
             if not transient or attempt == len(_ATTEMPT_TIMEOUTS) or elapsed + backoff >= _DEADLINE:
+                if transient:
+                    # Reconcile a lost acknowledgement within the same deadline.
+                    proof = await _reconcile(retry_http, endpoint, acquisition, policy,
+                                             scheduled + _DEADLINE - monotonic())
+                    if proof == "confirmed":
+                        metrics.recovered += 1
+                        metrics.reconciled += 1
+                        logger.warning("%s disposition=reconciled", detail)
+                        return None
+                    detail += f" reconciliation={proof}"
                 return f"{detail} disposition=unresolved"
             logger.warning("%s disposition=retry", detail)
             await asyncio.sleep(backoff)
