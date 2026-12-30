@@ -4,6 +4,8 @@ Train agentic LLMs in ALFWorld on one or two NVIDIA DGX Sparks, optionally with 
 
 ## What's new
 
+**Next release candidate.** The Mac can [confirm a turn's release](docs/turn-release.md) in the generation response, avoiding a second network request. An [optional total memory budget](docs/mlx-memory-budget.md) lets you size both MLX caches together while preserving the private request queue. Existing sizing defaults remain unchanged.
+
 **[v0.3.2](https://github.com/maziars/DIYRL/releases/tag/v0.3.2)** adds [joint generation admission](docs/joint-admission.md). The Sparks and Mac load a new policy in parallel and can start taking its requests together. Tune the Mac's share of routing decisions and its shared and private KV memory budgets independently. All three changes are opt-in.
 
 **[v0.3.1](https://github.com/maziars/DIYRL/releases/tag/v0.3.1)** adds an optional [shared SGLang Router](docs/shared-router.md) for Qwen3.5 disk-sidecar runs. Use `--hybrid-router smg` to favor a worker that has already seen a prompt prefix. The router shares traffic across the available machines and releases generation slots between agent calls. You can tune when load takes priority over cache reuse. The original local selector remains the default.

@@ -1,5 +1,13 @@
 # DIYRL release notes
 
+## Unreleased · v0.3.3 candidate
+
+- Confirm [per-turn Mac releases](docs/turn-release.md) in the sampled response. If the proof is missing, retain the original release path and reconcile lost acknowledgements against the exact retired acquisition and policy. Unknown IDs, delayed releases from an old policy and ambiguous generations cannot authorize publication.
+- Add `inline_confirmed`, `inline_fallbacks` and `reconciled` to lease diagnostics and W&B drain metrics.
+- Add [combined MLX sizing](docs/mlx-memory-budget.md) with `--kv-reserve-gib` and an optional `--kv-budget-gib` cap. This opt-in check preserves completed pool writes, per-request admission and in-place reload. The authenticated worker reports the initial estimate under `startup_memory`.
+
+Use matching proxy and controller code. The candidate needs no upstream source changes, new trainer image, checkpoint conversion or changes to the learning objective. Hardware qualification is pending.
+
 ## [v0.3.2](https://github.com/maziars/DIYRL/releases/tag/v0.3.2) (2026-12-29)
 
 - Add opt-in joint admission for asynchronous Spark disk sidecars with a Mac. Workers load concurrently and begin accepting the new policy together. The default remains immediate admission.
