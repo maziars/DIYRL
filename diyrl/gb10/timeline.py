@@ -71,6 +71,34 @@ def verify_import():
             raise RuntimeError("The proxy did not import the verified Dressage timeline patch")
 
 
+# Only flat JSON primitives in these four large fields can bypass conversion.
+# TransferQueue references, non-standard scalars and arbitrary metadata use FastAPI.
+_TIMELINE_ARRAY_TYPES = {
+    "tokens": (int,),
+    "full_loss_mask": (int,),
+    "full_logprobs": (float, int),
+    "full_versions": (str,),
+}
+
+
+def _encode_row(row: dict) -> dict:
+    """Avoid a second recursive copy of long, already JSON-compatible token arrays."""
+    from fastapi.encoders import jsonable_encoder
+
+    # Placeholders preserve wire order. Only the read-only snapshot's lists
+    # are shared until JSONResponse renders the bytes on this worker thread.
+    metadata = row.copy()
+    arrays = {}
+    for key, types in _TIMELINE_ARRAY_TYPES.items():
+        values = row.get(key)
+        if type(values) is list and all(type(x) in types for x in values):
+            arrays[key] = values
+            metadata[key] = None
+    encoded = jsonable_encoder(metadata)
+    encoded.update(arrays)
+    return encoded
+
+
 class TimelineReader:
     """Read finalized records only. A drain can detach them while they are encoded."""
 
@@ -79,7 +107,6 @@ class TimelineReader:
         self.capacity = asyncio.Semaphore(1)
 
     def _render(self, trajectory_id, instance_id):
-        from fastapi.encoders import jsonable_encoder
         from fastapi.responses import JSONResponse
 
         store = self.store
@@ -94,9 +121,13 @@ class TimelineReader:
                          total_instances=len(store._by_instance), ready_instances=len(store._ready_instances_locked()))
         ordered = sorted(selected, key=lambda item: (item.segment_index, item.timestamp))
         # Only immutable response bytes cross back to the event loop.
-        return JSONResponse(jsonable_encoder(dict(success=bool(ordered), mode="trajectory",
-                                                  data=[item.to_dict() for item in ordered],
-                                                  meta_info=stats, drained=False)))
+        return JSONResponse({
+            "success": bool(ordered),
+            "mode": "trajectory",
+            "data": [_encode_row(item.to_dict()) for item in ordered],
+            "meta_info": stats,
+            "drained": False,
+        })
 
     async def read(self, trajectory_id, instance_id):
         await self.capacity.acquire()

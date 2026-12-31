@@ -122,7 +122,7 @@ class TimelineReadTests(unittest.IsolatedAsyncioTestCase):
             actual = await candidate.post(READ, json=body, headers=headers)
             self.assertEqual((actual.status_code, expected.status_code), (status, status))
             self.assertEqual(actual.headers["content-type"], expected.headers["content-type"])
-            self.assertEqual(actual.json(), expected.json())
+            self.assertEqual(actual.content, expected.content)
             self.assertEqual(patched.stats(), baseline.stats())
             return actual.json()
 
