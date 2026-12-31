@@ -10,14 +10,14 @@ from pathlib import Path
 import signal
 import socket
 import sys
-from time import monotonic
+from time import monotonic, time
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 import httpx
 import psutil
 import uvicorn
 
-from .protocol import Filename, Manifest, Version, manifest_digest, validate_generation
+from .protocol import Filename, Manifest, Version, manifest_digest, turn_key, validate_generation
 from .qwen35_serving import CUDA_WIDTHS, SPARK_MAMBA_KV_RATIO, SPARK_MEMORY_FRACTION, TRITON_KV_SPLITS, token_budget
 from .spark_residency import native_phase, release_cache, reload_and_resume
 from .worker import CheckpointCache, native_client
@@ -330,6 +330,10 @@ class SparkWorker:
         self.in_flight.add(rid)
         self.idle.clear()
         native_url = self.url
+        key = turn_key(rid)
+        started = monotonic()
+        logger.info("Spark turn hop=sidecar_to_native stage=dispatch time=%.6f worker=%s policy=%s "
+                    "turn=%s prompt_tokens=%d", time(), self.worker_id, version, key, prompt)
         try:
             async with asyncio.timeout(self.timeout):
                 response = await self.client.post(native_url + "/generate", json=payload)
@@ -342,8 +346,14 @@ class SparkWorker:
                         or (meta.get("finish_reason") or {}).get("type") not in ("length", "stop")
                         or self.status().get("version") != version):
                     raise HTTPException(409, "Discarding a cancelled, retracted or superseded turn")
+                logger.info("Spark turn hop=sidecar_to_native stage=validated time=%.6f worker=%s policy=%s "
+                            "turn=%s elapsed_s=%.3f outputs=%d", time(), self.worker_id, version, key,
+                            monotonic()-started, len(body["output_ids"]))
                 return body
-        except (asyncio.CancelledError, TimeoutError, httpx.TransportError):
+        except (asyncio.CancelledError, TimeoutError, httpx.TransportError) as exc:
+            logger.warning("Spark turn hop=sidecar_to_native stage=uncertain time=%.6f worker=%s policy=%s "
+                           "turn=%s elapsed_s=%.3f error=%s", time(), self.worker_id, version, key,
+                           monotonic()-started, type(exc).__name__)
             # The native scheduler can still be decoding after its HTTP client gives up.
             # Keep the original slot and request ID until the bounded abort attempt ends.
             if self.version == version and self.url == native_url:
@@ -352,7 +362,7 @@ class SparkWorker:
                         abort = await self.client.post(native_url + "/abort_request", json={"rid": rid})
                         abort.raise_for_status()
                 except (httpx.HTTPError, TimeoutError) as error:
-                    logger.warning("Could not confirm native abort for Spark request %s (%s)", rid, type(error).__name__)
+                    logger.warning("Could not confirm native abort for Spark turn %s (%s)", key, type(error).__name__)
             raise
         finally:
             self.in_flight.remove(rid)
@@ -456,6 +466,10 @@ def main():
                          keep_alive=args.keep_sglang_alive)
     # HTTPX keeps idle sockets for five seconds. Let the client retire them
     # first so a new generation POST does not race the server's idle close.
+    if not logger.isEnabledFor(logging.INFO):
+        logger.addHandler(logging.StreamHandler())
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
     uvicorn.run(create_app(worker, args.token_file.read_text().strip()), host=args.host, port=args.port,
                 timeout_keep_alive=30)
 

@@ -10,7 +10,7 @@ import logging
 import math
 import os
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 import httpx
@@ -21,7 +21,7 @@ from diyrl.profiles import PROFILES, QWEN3
 
 from . import router_options
 from .admission import Backend, Cohort, DrainRequest, Publication, PublicationGate, Worker, WorkerReady, _origin
-from .protocol import WorkerID, validate_native_turn
+from .protocol import WorkerID, turn_key, validate_native_turn
 from .config import synchronous_rollouts, uses_spark_disk_workers
 from .lease_cleanup import ReleaseMetrics, release_lease
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, acquisition_id, policy_lag
@@ -89,12 +89,19 @@ class HybridRouterClient(GB10RouterClient):
         super().__init__(self.mac_origin or _origin(router_origin), timeout=timeout, **transport_options)
         # Raw Slime CUDA engines use the unauthenticated client above. Only configured
         # Mac or disk-worker APIs receive the run's bearer token.
-        api_origin = self.mac_origin or next(iter((self.disk_origins or {}).values()), None)
+        auth = {"Authorization": f"Bearer {token}"}
         self.worker_api = None
-        if api_origin is not None:
-            self.worker_api = GB10RouterClient(
-                api_origin, timeout=timeout, headers={"Authorization": f"Bearer {token}"}, **transport_options,
-            )
+        if self.mac_origin is not None:
+            self.worker_api = GB10RouterClient(self.mac_origin, timeout=timeout, headers=auth, **transport_options)
+        self.spark_api = None
+        if self.disk_origins:
+            # The proxy-to-sidecar hop is independent of the sidecar's own
+            # native HTTP client. Avoid carrying idle sockets across bursts.
+            spark = next(url for url in self.disk_origins.values() if url != self.mac_origin)
+            options = dict(transport_options)
+            limit = options["limits"].max_connections if "limits" in options else 100
+            options["limits"] = httpx.Limits(max_connections=limit, max_keepalive_connections=0)
+            self.spark_api = GB10RouterClient(spark, timeout=timeout, headers=auth, **options)
         self.release_metrics = ReleaseMetrics()
         self.retry_http = None
         if self.mac_origin:
@@ -495,7 +502,7 @@ class HybridRouterClient(GB10RouterClient):
         if worker.ready.backend == "mac":
             return self.worker_api, f"{self.mac_origin}/trajectories/{self.episodes[session].acquisition}"
         if self.disk_origins is not None:
-            return self.worker_api, f"{worker.ready.url}/policies/{worker.ready.version}"
+            return self.spark_api, f"{worker.ready.url}/policies/{worker.ready.version}"
         return self, worker.ready.url
 
     async def generate(
@@ -527,6 +534,7 @@ class HybridRouterClient(GB10RouterClient):
                 sampling_params = {**sampling_params, "max_new_tokens": budget}
             client, endpoint = self._endpoint(routing_key, worker)
             episode.dispatched.add(request_id)
+            dispatched_at = monotonic()
             if self.publications is not None:
                 self.publications.first_dispatch.setdefault(worker.worker_id, monotonic() - self.publications.opened)
             # A failed connection has sent no HTTP request. Keep the same lease,
@@ -601,6 +609,15 @@ class HybridRouterClient(GB10RouterClient):
             raise
         except (httpx.TransportError, asyncio.CancelledError) as exc:
             if worker is not None:
+                if worker.ready.backend == "cuda" and self.spark_api is not None:
+                    cause = exc.__cause__
+                    while cause is not None and cause.__cause__ is not None:
+                        cause = cause.__cause__
+                    logger.error("Spark turn hop=proxy_to_sidecar stage=generate time=%.6f worker=%s policy=%s "
+                                 "turn=%s role=%s prompt_tokens=%d elapsed_s=%.3f error=%s errno=%s",
+                                 time(), worker.worker_id, worker.ready.version, turn_key(request_id),
+                                 "helper" if auxiliary else "actor", len(input_ids), monotonic()-dispatched_at,
+                                 type(exc).__name__, getattr(cause, "errno", None))
                 self._fault(worker, f"native request completion is uncertain ({type(exc).__name__})")
                 with suppress(httpx.HTTPError):
                     await self._abort_native(routing_key, worker, request_id)
@@ -686,6 +703,8 @@ class HybridRouterClient(GB10RouterClient):
         await asyncio.gather(*(self.drop(session) for session in list(self.episodes)))
         if self.shared_router is not None:
             await self.shared_router.close()
+        if self.spark_api is not None:
+            await self.spark_api.close()
         if self.worker_api is not None:
             await self.worker_api.close()
         if self.retry_http is not None:

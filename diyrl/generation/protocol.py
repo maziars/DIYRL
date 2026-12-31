@@ -34,6 +34,11 @@ class Manifest(BaseModel):
         return self
 
 
+def turn_key(request_id: str) -> str:
+    """Correlate a single generation across hops without logging its session ID or prompt."""
+    return hashlib.sha256(request_id.encode()).hexdigest()
+
+
 def file_identity(path: Path) -> CheckpointFile:
     with path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
