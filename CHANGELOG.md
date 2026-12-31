@@ -2,6 +2,7 @@
 
 ## Unreleased · v0.3.3 candidate
 
+- Reduce proxy stalls during [large timeline reads](docs/training-reference.md#large-timeline-reads). With `--offload-timeline-reads`, verified token, mask, logprob and policy-version arrays can go directly to the JSON response encoder. The wire format and training reads stay unchanged.
 - Confirm [per-turn Mac releases](docs/turn-release.md) in the sampled response. If the proof is missing, retain the original release path and reconcile lost acknowledgements against the exact retired acquisition and policy. Unknown IDs, delayed releases from an old policy and ambiguous generations cannot authorize publication.
 - Add `inline_confirmed`, `inline_fallbacks` and `reconciled` to lease diagnostics and W&B drain metrics.
 - Add [combined MLX sizing](docs/mlx-memory-budget.md) with `--kv-reserve-gib` and an optional `--kv-budget-gib` cap. This opt-in check preserves completed pool writes, per-request admission and in-place reload. The authenticated worker reports the initial estimate under `startup_memory`.

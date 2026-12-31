@@ -70,9 +70,13 @@ async def trial(args):
         elapsed = monotonic() - start
     if len(set(responses)) != 1 or store.stats()["total_items"] != args.turns:
         raise RuntimeError("Concurrent reads changed the stored data or disagreed")
+    # getrusage reports bytes on macOS and KiB on Linux.
+    peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        peak_rss //= 1024
     print(json.dumps(dict(bytes=responses[0][0], digest=responses[0][1], seconds=elapsed,
                           max_loop_lag_s=max(delays), max_write_s=max(writes), unrelated_writes=len(writes),
-                          max_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)))
+                          max_rss_kib=peak_rss)))
 
 
 def main():

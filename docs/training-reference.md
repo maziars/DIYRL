@@ -131,11 +131,24 @@ In these runs native checkpoints include optimizer state and the fixed-group pro
 
 With a KL loss, each Spark rank also needs scratch disk space for one copy of its frozen reference weights (7.83 GiB per rank in the Qwen3.5-4B two-Spark run). The trainer captures the weights on first load, verifies their SHA-256 values after each restore, and releases the scratch file when the actor exits. The per-tensor digests remain in `phase-swap/rank-<rank>/frozen-reference.json` under the run output directory.
 
+### Large timeline reads
+
+Use `--offload-timeline-reads` when a client audits complete turn histories during rollout collection. Each turn can include the entire prefix. Several long episodes finishing together can delay unrelated HTTP requests, including Studio lease cleanup.
+
+The flag applies only to explicit `segment_view="timeline"` reads with `drain=false`. The proxy takes a read-only snapshot and renders one response at a time in a background thread. It checks the types of the token, loss-mask, logprob and version arrays before passing them to the JSON serializer. Metadata, transfer references and arrays with unexpected types still go through FastAPI's normal conversion. The trainer's consuming reads, sampling and policy admission are unchanged.
+
+To check response bytes and loop delay on CPU, run the [synthetic comparison](../experiments/timeline_reads.py) from the repo root in the trainer environment. This compares the pinned Dressage endpoint with the optimized endpoint. It reports response size, time, maximum event-loop delay and concurrent write progress. The four overlapping reads can use substantial host RAM.
+
+```bash
+PYTHONPATH="$PWD:$PWD/upstream/dressage:$PWD/upstream/slime:${PYTHONPATH:-}" \
+  python experiments/timeline_reads.py --turns 100 --tokens 65536 --readers 4
+```
+
 ### Studio lease recovery
 
 One logical TITO session can use several physical Studio slots over its lifetime. The hybrid router gives each acquisition a fresh `acq-<uuid>-<session suffix>` key and pins it to the exact policy selected for that turn. The worker sees the same key for registration, generation, abort and release. The proxy keeps the original session ID and policy history. A delayed release cannot affect a later acquisition, including one on the same policy.
 
-The router waits for HTTP 204 before reusing the slot. A disconnect or lost acknowledgement triggers up to two more DELETE attempts on fresh connections, with a 12-second overall budget. HTTP 202 means the worker is still finishing a turn. Authentication errors, conflicting policies and exhausted retries block publication. Cleanup never resends a generation. An uncertain generation blocks publication even if cleanup succeeds.
+For single-turn ownership, the proxy can [verify retirement in the generation reply](turn-release.md). Otherwise it waits for HTTP 204 on DELETE. A disconnect or lost acknowledgement triggers up to two more DELETE attempts on fresh connections, with a 12-second overall budget. HTTP 202 means the worker is still finishing a turn. If those replies are lost, the proxy can verify the exact retired acquisition within the remaining time. An unconfirmed release still blocks publication. Cleanup never resends a generation.
 
 Upgrade the router and Mac worker together between runs. The URL format still works with an older worker, but only the updated worker rejects reordered registrations after release and distinguishes a pending release from a free slot. It remembers retired acquisition IDs until the next policy activation. Existing session-based clients keep their original routes.
 
