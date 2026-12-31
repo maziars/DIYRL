@@ -166,7 +166,8 @@ class SparkDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.output_token_logprobs, [-0.125])
         self.assertEqual(self.sampled, ["different-turn"])
         self.assertEqual(
-            (await self.drain())["spark_dispatch"], {"fenced_before_dispatch": 1, "unconfirmed": 0}
+            (await self.drain())["spark_dispatch"],
+            {"attempted": 2, "read_errors": 1, "fenced_before_dispatch": 1, "unconfirmed": 0},
         )
 
     async def test_helper_uses_the_same_fence_and_cannot_create_actor_tokens(self):
@@ -174,13 +175,21 @@ class SparkDispatchTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as failed:
             await self.turn(helper=True)
         self.assertEqual(failed.exception.detail["stage"], "before_native_dispatch")
+        self.assertEqual(self.pool.status()["spark_dispatch"]["attempted"], 1)
         self.assertEqual((await self.pool.drop("actor", finish=True))["turns"], [])
         await self.drain()
 
     async def test_lost_completed_reply_and_abort_conflict_block_publication(self):
         self.failure = "after"
-        with self.assertRaises(httpx.ReadError):
+        with self.assertLogs("diyrl.generation", "WARNING") as logs, self.assertRaises(httpx.ReadError):
             await self.turn()
+        messages = "\n".join(logs.output)
+        self.assertIn("attempted=1 read_errors=1", messages)
+        self.assertIn("turn=" + turn_key("request-80"), messages)
+        self.assertRegex(messages, r"Spark fence unconfirmed .*status=409")
+        self.assertRegex(messages, r"Native abort unconfirmed .*status=409")
+        self.assertNotIn("request-80", messages)
+        self.assertNotIn(TOKEN, messages)
         self.assertEqual((len(self.sampled), len(self.sent), len(self.fences)), (1, 1, 1))
         self.assertEqual((await self.transport.handle_async_request(self.sent[0])).status_code, 409)
         self.assertEqual((await self.transport.handle_async_request(self.fences[0])).status_code, 409)

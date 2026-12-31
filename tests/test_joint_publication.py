@@ -239,3 +239,8 @@ class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.to_thread(self.driver.drain_sparks, 32, self.record)
         drained = next(e for e in self.events if e["phase"]=="spark_drain")
         self.assertEqual(phase_metrics(drained)["generation/phase/spark_drain/spark_dispatch/fenced_before_dispatch"], 0)
+        for field in ("attempted", "read_errors"):
+            self.assertEqual(
+                phase_metrics(drained)[f"generation/phase/spark_drain/spark_dispatch/{field}"],
+                drained["result"]["spark_dispatch"][field],
+            )

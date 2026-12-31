@@ -87,7 +87,9 @@ def phase_metrics(event):
         dispatch = event.get("result", {}).get("first_dispatch_seconds", {})
         values.update(_numbers(f"{prefix}/first_dispatch_seconds", dispatch, dispatch))
         spark = event.get("result", event).get("spark_dispatch", {})
-        values.update(_numbers(f"{prefix}/spark_dispatch", spark, ("fenced_before_dispatch", "unconfirmed")))
+        values.update(_numbers(f"{prefix}/spark_dispatch", spark, (
+            "attempted", "read_errors", "fenced_before_dispatch", "unconfirmed",
+        )))
         router = event.get("result", event).get("router", {})
         values.update(_numbers(f"{prefix}/router", router, (
             "actor", "auxiliary", "selected", "stale", "capacity_waits", "constrained", "errors",

@@ -103,6 +103,8 @@ class HybridRouterClient(GB10RouterClient):
             limit = options["limits"].max_connections if "limits" in options else 100
             options["limits"] = httpx.Limits(max_connections=limit, max_keepalive_connections=0)
             self.spark_api = GB10RouterClient(spark, timeout=timeout, headers=auth, **options)
+        self.spark_attempts = 0
+        self.spark_read_errors = 0
         self.spark_fenced = 0
         self.spark_unconfirmed = 0
         self.release_metrics = ReleaseMetrics()
@@ -544,6 +546,9 @@ class HybridRouterClient(GB10RouterClient):
                 endpoint = f"{endpoint}/{turn.path}"
             episode.dispatched.add(request_id)
             dispatched_at = monotonic()
+            if worker.ready.backend == "cuda" and self.spark_api is not None:
+                # Count logical calls, including helpers, once even on a connect retry.
+                self.spark_attempts += 1
             if self.publications is not None:
                 self.publications.first_dispatch.setdefault(worker.worker_id, monotonic() - self.publications.opened)
             # A failed connection has sent no HTTP request. Keep the same lease,
@@ -569,6 +574,17 @@ class HybridRouterClient(GB10RouterClient):
                     logger.warning("Retrying connection to hybrid worker %s before dispatch (%s)",
                                    worker.worker_id, type(exc).__name__)
                 except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+                    if worker.ready.backend == "cuda" and self.spark_api is not None:
+                        if isinstance(exc, httpx.ReadError):
+                            self.spark_read_errors += 1
+                        # Record the original failure before any fence or abort adds latency.
+                        logger.warning("Spark transport failure time=%.6f worker=%s policy=%s turn=%s "
+                                       "role=%s elapsed_s=%.3f error=%s reserved=%d slots=%d "
+                                       "attempted=%d read_errors=%d",
+                                       time(), worker.worker_id, worker.ready.version, turn_key(request_id),
+                                       "helper" if auxiliary else "actor", monotonic()-dispatched_at,
+                                       type(exc).__name__, worker.reserved, worker.ready.slots,
+                                       self.spark_attempts, self.spark_read_errors)
                     # Do not retry sampling. A validated fence can only turn
                     # this into a failed call with no native execution.
                     if (turn is not None and not episode.abort_requested and not episode.closing
@@ -650,8 +666,9 @@ class HybridRouterClient(GB10RouterClient):
                 try:
                     await self._abort_native(routing_key, worker, request_id)
                 except Exception as abort_error:
-                    logger.warning("Native abort unconfirmed worker=%s turn=%s error=%s",
-                                   worker.worker_id, turn_key(request_id), type(abort_error).__name__)
+                    status = abort_error.response.status_code if isinstance(abort_error, httpx.HTTPStatusError) else None
+                    logger.warning("Native abort unconfirmed worker=%s turn=%s error=%s status=%s",
+                                   worker.worker_id, turn_key(request_id), type(abort_error).__name__, status)
             raise
         finally:
             self._finish_selection(episode)
@@ -703,7 +720,8 @@ class HybridRouterClient(GB10RouterClient):
         return {"turns": episode.turns} if finish else None
 
     def _dispatch_status(self):
-        return {"fenced_before_dispatch": self.spark_fenced, "unconfirmed": self.spark_unconfirmed}
+        return {"attempted": self.spark_attempts, "read_errors": self.spark_read_errors,
+                "fenced_before_dispatch": self.spark_fenced, "unconfirmed": self.spark_unconfirmed}
 
     def status(self) -> dict:
         self._expire()

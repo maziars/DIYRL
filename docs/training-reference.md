@@ -156,6 +156,16 @@ Use the authenticated `GET /hybrid/status` to inspect `lease_cleanup`, each work
 
 The [CPU regression tests](../tests/test_lease_recovery.py) exercise the real proxy, worker routes, checkpoint transfer and policy activation with a simulated model. Run `python -m unittest discover -s tests -p test_lease_recovery.py` in the trainer environment. In a separate loopback test, three staggered replies overlapped a 5.23-second pause on the proxy loop. The original router lost one release and returned HTTP 503 on drain, even with a 30-second DELETE timeout. With recovery enabled the worker confirmed the release on attempt two, about 54 ms after the pause ended. All three slots drained.
 
+### Diagnosing a lost Spark response
+
+The disk-sidecar proxy uses fresh HTTP connections for Spark requests. A `ReadError` means the proxy could not read the reply. The controller may still have received and executed the request. Neither a healthy engine nor HTTP 409 from an abort resolves that uncertainty.
+
+1. Find `Spark transport failure` in the proxy log. Use the hashed `turn`, worker and policy to match the controller log. The elapsed time and slot counts describe the original failure, before any follow-up request.
+2. Check the controller's `stage=dispatch` and `stage=validated` events. Dispatch records the intent to call SGLang. Validation means the controller received a complete result with aligned scores. The absence of a log line cannot prove that no tokens were sampled.
+3. A matching `proof=fenced` means the same controller activation has excluded native execution, including a delayed submission. This returns a non-retryable, turn-local 503. An unconfirmed fence or lost sampled reply still blocks the affected worker and its next drain. Keep the logs and resume from a verified checkpoint if necessary. Never resubmit an uncertain turn.
+
+The authenticated `GET /hybrid/status` exposes cumulative `spark_dispatch` counters. Compare changes in `read_errors` to changes in `attempted` over the same proxy lifetime. Attempts count Spark actor and helper calls once each, excluding publisher probes. `fenced_before_dispatch` and `unconfirmed` also cover other transport failures. Successful drains forward these counters to the phase log and W&B. For a failed drain, use the proxy log because the final metrics may never be published.
+
 ### W&B metrics
 
 Pass `--wandb-project YOUR_PROJECT` to the ALFWorld recipe to log to your own W&B project. The reward chart uses `rollout/raw_reward_trajectory_mean` for the batch consumed at each completed `train/step`. [Public training history](training-history.json) · [Mac GPU and unified memory metrics](#log-mac-gpu-and-unified-memory)

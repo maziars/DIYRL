@@ -2,6 +2,7 @@
 
 ## Unreleased · v0.3.3 candidate
 
+- [Trace lost Spark replies](docs/training-reference.md#diagnosing-a-lost-spark-response) across the proxy and controller. Count attempts and read errors, avoid idle connection reuse and isolate a failed turn only when the controller can rule out native dispatch.
 - Reduce proxy stalls during [large timeline reads](docs/training-reference.md#large-timeline-reads). With `--offload-timeline-reads`, verified token, mask, logprob and policy-version arrays can go directly to the JSON response encoder. The wire format and training reads stay unchanged.
 - Confirm [per-turn Mac releases](docs/turn-release.md) in the sampled response. If the proof is missing, retain the original release path and reconcile lost acknowledgements against the exact retired acquisition and policy. Unknown IDs, delayed releases from an old policy and ambiguous generations cannot authorize publication.
 - Add `inline_confirmed`, `inline_fallbacks` and `reconciled` to lease diagnostics and W&B drain metrics.

@@ -59,7 +59,11 @@ async def confirm_no_dispatch(client, endpoint, turn: Turn, remaining: float):
     try:
         async with asyncio.timeout(timeout):
             response = await client.put(f"{endpoint}/fence", timeout=timeout)
-            return response.status_code == 200 and response.json() == turn.proof()
+            confirmed = response.status_code == 200 and response.json() == turn.proof()
+            if not confirmed:
+                logger.warning("Spark fence unconfirmed worker=%s policy=%s turn=%s status=%d",
+                               turn.worker, turn.policy, turn.key, response.status_code)
+            return confirmed
     except Exception as error:
         # Even a broken transport or closed client must fall back to faulting
         # the owner for the original error. Task cancellation still propagates.
