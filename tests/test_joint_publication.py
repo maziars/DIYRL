@@ -226,3 +226,16 @@ class JointPublicationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "address count"):
             await asyncio.to_thread(self.driver.require_idle, 1, self.record)
         self.actor.phaseswap_evict.assert_not_called()
+
+    async def test_proxy_adopts_the_verified_sidecar_dispatch_epoch(self):
+        await self.setup_phase(1)
+        def guarded(name, path, manifest, deadline):
+            return {**self.activate_spark(name, path, manifest, deadline), "dispatch_epoch": "d"*32}
+        self.sparks.prepare_worker.side_effect = guarded
+        await self.activate()
+        self.assertEqual(self.pool.workers["a"].ready.dispatch_epoch, "d"*32)
+        self.assertIsNone(self.pool.workers["studio"].ready.dispatch_epoch)
+        self.assertEqual(self.pool.status()["workers"]["a"]["dispatch_epoch"], "d"*32)
+        await asyncio.to_thread(self.driver.drain_sparks, 32, self.record)
+        drained = next(e for e in self.events if e["phase"]=="spark_drain")
+        self.assertEqual(phase_metrics(drained)["generation/phase/spark_drain/spark_dispatch/fenced_before_dispatch"], 0)

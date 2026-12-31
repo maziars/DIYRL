@@ -19,6 +19,7 @@ import uvicorn
 
 from .protocol import Filename, Manifest, Version, manifest_digest, turn_key, validate_generation
 from .qwen35_serving import CUDA_WIDTHS, SPARK_MAMBA_KV_RATIO, SPARK_MEMORY_FRACTION, TRITON_KV_SPLITS, token_budget
+from .spark_dispatch import DispatchLedger, Turn
 from .spark_residency import native_phase, release_cache, reload_and_resume
 from .worker import CheckpointCache, native_client
 
@@ -63,6 +64,7 @@ class SparkWorker:
         self.process = None
         self.version = None
         self.receipt = None
+        self.dispatch = None
         self.in_flight = set()
         self.idle = asyncio.Event()
         self.idle.set()
@@ -109,7 +111,7 @@ class SparkWorker:
             (directory / ".pruned").touch()
 
     async def stop(self):
-        self.receipt = self.parked = None
+        self.receipt = self.parked = self.dispatch = None
         child = self.process
         before = memory(child.pid if child else None)
         if child:
@@ -163,6 +165,7 @@ class SparkWorker:
                 raise HTTPException(409, "The Spark policy is not ready to be parked")
             self.retire(version)
             ready, self.receipt = self.receipt, None
+            self.dispatch = None
             try:
                 before = memory(self.process.pid)
                 async with asyncio.timeout(self.timeout):
@@ -266,7 +269,9 @@ class SparkWorker:
                     if self.max_total_tokens is None and capacity < context:
                         raise RuntimeError(f"Profiled KV pool holds {capacity} tokens, below context {context}")
                     limit = min(context, capacity)
+                    self.dispatch = DispatchLedger()
                     self.receipt = {**metrics, "worker_id": self.worker_id, "slots": self.slots, "state": "ready",
+                                    "dispatch_epoch": self.dispatch.epoch,
                                     "version": version, "native_version": version,
                                     "manifest_sha256": manifest_digest(manifest), "child_pid": self.process.pid,
                                     "max_context_tokens": limit - 2, "max_input_tokens": limit - 7,
@@ -307,7 +312,11 @@ class SparkWorker:
             raise RuntimeError(f"Spark SGLang exited during initialization; see {directory}/.spark-sglang.log")
         return identity
 
-    async def generate(self, version, payload):
+    def require_epoch(self, version, epoch):
+        if (self.dispatch is None or self.dispatch.epoch != epoch or self.status().get("version") != version):
+            raise HTTPException(409, "Stale or unavailable Spark activation")
+
+    async def generate(self, version, payload, *, turn=None):
         if self.status().get("version") != version:
             raise HTTPException(409, "Spark generation is closed for this policy")
         rid = payload.get("rid")
@@ -327,10 +336,18 @@ class SparkWorker:
             raise HTTPException(409, "Duplicate in-flight request ID")
         if len(self.in_flight) >= self.slots:
             raise HTTPException(429, "No Spark generation slot is available")
+        key = turn_key(rid)
+        if turn is not None:
+            self.require_epoch(version, turn.epoch)
+            if turn.key != key or turn.policy != version or turn.worker != self.worker_id:
+                raise HTTPException(409, "Spark turn identity mismatch")
+        # No yield between checking this incarnation, claiming the request
+        # and reserving the native slot. The legacy route honors fences too.
+        if self.dispatch is not None:
+            self.dispatch.claim(key)
         self.in_flight.add(rid)
         self.idle.clear()
         native_url = self.url
-        key = turn_key(rid)
         started = monotonic()
         logger.info("Spark turn hop=sidecar_to_native stage=dispatch time=%.6f worker=%s policy=%s "
                     "turn=%s prompt_tokens=%d", time(), self.worker_id, version, key, prompt)
@@ -431,9 +448,29 @@ def create_app(worker, token):
     async def generate(version: Version, request: Request):
         return await worker.generate(version, await request.json())
 
+    @app.post("/policies/{version}/turns/{epoch}/{key}/generate")
+    async def tracked_generate(version: Version, epoch: str, key: str, request: Request):
+        # A fence may arrive while this body is still being transferred.
+        payload = await request.json()
+        return await worker.generate(version, payload, turn=Turn(worker.worker_id, version, epoch, key))
+
+    @app.put("/policies/{version}/turns/{epoch}/{key}/fence")
+    async def fence(version: Version, epoch: str, key: Filename, response: Response):
+        worker.require_epoch(version, epoch)
+        if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+            raise HTTPException(422, "Invalid Spark turn key")
+        response.headers["Cache-Control"] = "no-store"
+        # No await between inspecting the live incarnation and installing the fence.
+        return worker.dispatch.fence(Turn(worker.worker_id, version, epoch, key))
+
+    @app.post("/policies/{version}/turns/{epoch}/{key}/abort_request")
     @app.post("/policies/{version}/abort_request")
     async def abort(version: Version, request: Request):
         payload = await request.json()
+        if "epoch" in request.path_params:
+            worker.require_epoch(version, request.path_params["epoch"])
+            if not isinstance(payload.get("rid"), str) or request.path_params["key"] != turn_key(payload["rid"]):
+                raise HTTPException(409, "Spark abort does not match this turn")
         if version != worker.version or not payload.get("rid") or payload["rid"] not in worker.in_flight:
             raise HTTPException(409, "No matching active turn")
         response = await worker.client.post(worker.url + "/abort_request", json={"rid": payload["rid"]}, timeout=10)

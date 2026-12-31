@@ -24,6 +24,7 @@ from .admission import Backend, Cohort, DrainRequest, Publication, PublicationGa
 from .protocol import WorkerID, turn_key, validate_native_turn
 from .config import synchronous_rollouts, uses_spark_disk_workers
 from .lease_cleanup import ReleaseMetrics, release_lease
+from .spark_dispatch import Turn, confirm_no_dispatch
 from .scheduler import RolloutTarget, TRAJECTORY_TIMEOUT, TrajectoryID, acquisition_id, policy_lag
 
 
@@ -102,6 +103,8 @@ class HybridRouterClient(GB10RouterClient):
             limit = options["limits"].max_connections if "limits" in options else 100
             options["limits"] = httpx.Limits(max_connections=limit, max_keepalive_connections=0)
             self.spark_api = GB10RouterClient(spark, timeout=timeout, headers=auth, **options)
+        self.spark_fenced = 0
+        self.spark_unconfirmed = 0
         self.release_metrics = ReleaseMetrics()
         self.retry_http = None
         if self.mac_origin:
@@ -310,6 +313,8 @@ class HybridRouterClient(GB10RouterClient):
         receipt = {"backend": request.backend, "workers": [worker.worker_id for worker in workers]}
         if self.shared_router is not None:
             receipt["router"] = self.shared_router.status()
+        if request.backend == "cuda" and self.disk_origins:
+            receipt["spark_dispatch"] = self._dispatch_status()
         if request.backend == "mac":
             receipt["lease_cleanup"] = asdict(self.release_metrics)
         return receipt
@@ -533,6 +538,10 @@ class HybridRouterClient(GB10RouterClient):
             if budget != requested:
                 sampling_params = {**sampling_params, "max_new_tokens": budget}
             client, endpoint = self._endpoint(routing_key, worker)
+            turn = None
+            if self.disk_origins and worker.ready.dispatch_epoch:
+                turn = Turn(worker.worker_id, worker.ready.version, worker.ready.dispatch_epoch, turn_key(request_id))
+                endpoint = f"{endpoint}/{turn.path}"
             episode.dispatched.add(request_id)
             dispatched_at = monotonic()
             if self.publications is not None:
@@ -559,6 +568,22 @@ class HybridRouterClient(GB10RouterClient):
                         raise
                     logger.warning("Retrying connection to hybrid worker %s before dispatch (%s)",
                                    worker.worker_id, type(exc).__name__)
+                except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+                    # Do not retry sampling. A validated fence can only turn
+                    # this into a failed call with no native execution.
+                    if (turn is not None and not episode.abort_requested and not episode.closing
+                            and await confirm_no_dispatch(client.http, endpoint, turn, episode.deadline - monotonic())
+                            and self.workers.get(turn.worker) is worker and episode.worker is worker
+                            and not episode.abort_requested and not episode.closing and monotonic() < episode.deadline):
+                        self.spark_fenced += 1
+                        logger.warning("Spark turn hop=proxy_to_sidecar stage=before_native_dispatch "
+                                       "worker=%s policy=%s turn=%s error=%s proof=fenced",
+                                       turn.worker, turn.policy, turn.key, type(exc).__name__)
+                        raise HTTPException(
+                            503, {"error": "spark_turn_not_dispatched", "retryable": False, **turn.proof()},
+                            headers={"x-should-retry": "false", "Cache-Control": "no-store"},
+                        ) from exc
+                    raise
             ready = worker.ready
             if (reply.weight_version != ready.native_version or not reply.output_versions
                     or any(version != ready.native_version for version in reply.output_versions)):
@@ -610,8 +635,11 @@ class HybridRouterClient(GB10RouterClient):
         except (httpx.TransportError, asyncio.CancelledError) as exc:
             if worker is not None:
                 if worker.ready.backend == "cuda" and self.spark_api is not None:
+                    self.spark_unconfirmed += 1
                     cause = exc.__cause__
-                    while cause is not None and cause.__cause__ is not None:
+                    for _ in range(6):
+                        if cause is None or cause.__cause__ is None:
+                            break
                         cause = cause.__cause__
                     logger.error("Spark turn hop=proxy_to_sidecar stage=generate time=%.6f worker=%s policy=%s "
                                  "turn=%s role=%s prompt_tokens=%d elapsed_s=%.3f error=%s errno=%s",
@@ -619,8 +647,11 @@ class HybridRouterClient(GB10RouterClient):
                                  "helper" if auxiliary else "actor", len(input_ids), monotonic()-dispatched_at,
                                  type(exc).__name__, getattr(cause, "errno", None))
                 self._fault(worker, f"native request completion is uncertain ({type(exc).__name__})")
-                with suppress(httpx.HTTPError):
+                try:
                     await self._abort_native(routing_key, worker, request_id)
+                except Exception as abort_error:
+                    logger.warning("Native abort unconfirmed worker=%s turn=%s error=%s",
+                                   worker.worker_id, turn_key(request_id), type(abort_error).__name__)
             raise
         finally:
             self._finish_selection(episode)
@@ -634,6 +665,9 @@ class HybridRouterClient(GB10RouterClient):
 
     async def _abort_native(self, session: str, worker: Worker, request_id: str) -> None:
         client, endpoint = self._endpoint(session, worker)
+        if self.disk_origins and worker.ready.dispatch_epoch:
+            turn = Turn(worker.worker_id, worker.ready.version, worker.ready.dispatch_epoch, turn_key(request_id))
+            endpoint = f"{endpoint}/{turn.path}"
         response = await client.http.post(f"{endpoint}/abort_request", json={"rid": request_id}, timeout=5)
         response.raise_for_status()
 
@@ -668,6 +702,9 @@ class HybridRouterClient(GB10RouterClient):
             self._forget(session, episode)
         return {"turns": episode.turns} if finish else None
 
+    def _dispatch_status(self):
+        return {"fenced_before_dispatch": self.spark_fenced, "unconfirmed": self.spark_unconfirmed}
+
     def status(self) -> dict:
         self._expire()
         router = {"router": self.shared_router.status()} if self.shared_router is not None else {}
@@ -676,7 +713,8 @@ class HybridRouterClient(GB10RouterClient):
             "proxy_epoch": self.publications.epoch, "publication": publication,
             "configured_workers": self.disk_origins, "routing_slots": self.publications.slots,
         }
-        return {**router, **admission, "workers": {
+        dispatch = {"spark_dispatch": self._dispatch_status()} if self.disk_origins else {}
+        return {**router, **admission, **dispatch, "workers": {
             worker_id: {
                 **worker.ready.model_dump(), "accepting": worker.accepting, "failed": worker.failed,
                 "first_failure": worker.first_failure,

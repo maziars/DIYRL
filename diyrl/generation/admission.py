@@ -33,6 +33,7 @@ class WorkerReady(BaseModel):
     slots: int = Field(gt=0)
     version: Version
     native_version: str = Field(min_length=1)
+    dispatch_epoch: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     max_input_tokens: int | None = Field(default=None, gt=0)
     max_context_tokens: int | None = Field(default=None, gt=0)
 
@@ -42,6 +43,8 @@ class WorkerReady(BaseModel):
     def check_versions(self):
         if self.native_version.strip().lower() in {"", "-1", "none", "unknown"}:
             raise ValueError("The worker must confirm a native policy version")
+        if self.backend != "cuda" and self.dispatch_epoch is not None:
+            raise ValueError("Only Spark controllers can advertise a dispatch epoch")
         if self.backend == "mac" and self.native_version != self.version:
             raise ValueError("Mac workers publish the canonical policy version directly")
         return self

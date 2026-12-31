@@ -107,6 +107,7 @@ class JointPhaseSwap:
         started = monotonic()
         drained = self._drain_cohort()
         record("cohort_drain", started, rollout_id, lease_cleanup=drained.get("lease_cleanup", {}),
+               spark_dispatch=drained.get("spark_dispatch", {}),
                **({"router": drained["router"]} if "router" in drained else {}))
         self._yield_sparks(rollout_id, record)
 
@@ -202,6 +203,8 @@ class JointPhaseSwap:
             self.spark_width = width
             workers[name] = {"backend": "cuda", "slots": self.spark_slots, **{k: receipt[k] for k in
                              ("url", "version", "native_version", "max_context_tokens", "max_input_tokens")}}
+            if receipt.get("dispatch_epoch") is not None:
+                workers[name]["dispatch_epoch"] = receipt["dispatch_epoch"]
         return workers
 
     @staticmethod
