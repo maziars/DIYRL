@@ -23,3 +23,21 @@ A mixed-version deployment falls back to DELETE when inline confirmation is unav
 Run `python -m pytest tests/test_lease_recovery.py tests/test_generation_admission.py tests/test_smg_process.py tests/test_generation_wandb.py` with the pinned Dressage and Slime packages. The lease suite includes a 64-session delayed reply test and lost DELETE acknowledgments across a policy transition.
 
 Inspect `lease_cleanup` on the authenticated hybrid status and drain receipts. `inline_confirmed` counts successful per-turn releases. `inline_fallbacks` counts absent or mismatched receipts. `reconciled` counts confirmed retirements after ambiguous DELETEs and is included in `recovered`. A nonzero `unresolved` remains a publication failure. Upgrade both processes together to use the fast path.
+
+## Hardware checks in v0.3.3
+
+Two DGX Sparks and a 256 GiB Mac Studio ran Qwen3.5-4B in BF16 with joint admission and a shared SGLang router. Each Spark had 16 generation slots. The Studio had 64 slots, four router addresses, and the [explicit memory plan](mlx-memory-budget.md#reproduce-a-measured-setup).
+
+**Training.** A two-update ALFWorld test used four prompts with four attempts each and up to eight actions per attempt. The Sparks handled 34 generation calls and the Studio confirmed 190 releases in its replies. The first update had zero advantages. On the second, eight trajectories contributed gradients. The Studio completed lookahead before the Sparks needed to rejoin and loaded both weight updates in place. We verified both checkpoint shard receipts, file sizes and the prompt cursor. We did not test a fresh checkpoint restore on this release.
+
+**Generation.** A separate serving test used two frozen policy exports. All 64 waiting sessions stayed unassigned until the new policy was ready on all three workers. The test mixed 3,520 routed calls with 8,582 calls directed to the Sparks. It included 192 archived browser-agent prompts, histories up to 65,441 input tokens and 14 bursts of four concurrent timeline reads. The longest measured proxy pause was 1.92 seconds.
+
+| Worker | Ordinary calls | Unplanned read errors |
+|---|---:|---:|
+| Spark 1 | 5,057 | 0 |
+| Spark 2 | 5,089 | 0 |
+| Mac Studio | 1,956 | 0 |
+
+Each Spark call used a fresh connection and matched exactly one dispatch and one validated reply. In separate fault tests, the controller prevented a delayed Spark request from starting after a simulated pre-dispatch failure. The Studio confirmed retirement after three deliberately discarded DELETE replies. No generation was replayed.
+
+The serving test used recorded prompts and synthetic traffic, without a live browser or optimizer. The original lost Spark reply did not recur. This sample cannot establish the rate of rare transport failures. See [diagnosing a lost Spark response](training-reference.md#diagnosing-a-lost-spark-response) for the counters and recovery limits.

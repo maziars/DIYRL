@@ -1,6 +1,6 @@
 # DIYRL release notes
 
-## Unreleased · v0.3.3 candidate
+## [v0.3.3](https://github.com/maziars/DIYRL/releases/tag/v0.3.3) (2026-12-31)
 
 - [Trace lost Spark replies](docs/training-reference.md#diagnosing-a-lost-spark-response) across the proxy and controller. Count attempts and read errors, avoid idle connection reuse and isolate a failed turn only when the controller can rule out native dispatch.
 - Reduce proxy stalls during [large timeline reads](docs/training-reference.md#large-timeline-reads). With `--offload-timeline-reads`, verified token, mask, logprob and policy-version arrays can go directly to the JSON response encoder. The wire format and training reads stay unchanged.
@@ -8,7 +8,9 @@
 - Add `inline_confirmed`, `inline_fallbacks` and `reconciled` to lease diagnostics and W&B drain metrics.
 - Add [combined MLX sizing](docs/mlx-memory-budget.md) with `--kv-reserve-gib` and an optional `--kv-budget-gib` cap. This opt-in check preserves completed pool writes, per-request admission and in-place reload. The authenticated worker reports the initial estimate under `startup_memory`.
 
-Use matching proxy and controller code. The candidate needs no upstream source changes, new trainer image, checkpoint conversion or changes to the learning objective. Hardware qualification is pending.
+Upgrade the trainer checkout, proxy and all generation controllers together between runs. Keep the existing trainer image, upstream pins, checkpoint format and learning objective. Remove any downstream backport of single-turn release before building your runtime.
+
+[Hardware checks](docs/turn-release.md#hardware-checks-in-v033) covered two ALFWorld training updates and a separate 12,102-call generation stress test. A lost reply can still block a drain if the controller cannot rule out execution. The exact cause of the original Spark read failure remains unknown.
 
 ## [v0.3.2](https://github.com/maziars/DIYRL/releases/tag/v0.3.2) (2026-12-29)
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diyrl"
-version = "0.3.3rc1"
+version = "0.3.3"
 requires-python = ">=3.11"
 
 [project.entry-points."sglang.srt.plugins"]
